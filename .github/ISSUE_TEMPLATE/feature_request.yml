@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest a capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security implications
+      description: Does it touch files, the network, scripts or secrets? What should be approval-gated?
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Fit with the project
+      options:
+        - label: It can work offline or degrade gracefully without a model
+        - label: It does not add telemetry, tracking or a mandatory account
