@@ -41,6 +41,29 @@ cargo clippy --all-targets
 cargo fmt
 ```
 
+## Building installers
+
+```bash
+npm run tauri -- build                 # bundles for the current platform
+npm run tauri -- build --bundles nsis  # just the Windows NSIS installer
+```
+
+Tauri produces NSIS/MSI on Windows, `.dmg`/`.app` on macOS and `.AppImage`/`.deb`/`.rpm` on
+Linux. Packaging requires the platform's tooling: NSIS and WiX are downloaded automatically
+on Windows, macOS needs Xcode command-line tools, and Linux needs `patchelf`, `rpmbuild` and
+`libfuse2` for AppImage.
+
+A universal macOS build needs both Rust targets:
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run tauri -- build --target universal-apple-darwin
+```
+
+Releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) on
+a `v*` tag. It builds all three platforms and attaches the packages to a GitHub Release, so no
+cross-compilation is needed locally.
+
 ## Windows without Visual Studio
 
 The MSVC linker ships with Visual Studio Build Tools. If you do not have them:

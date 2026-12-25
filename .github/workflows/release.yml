@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - platform: ubuntu-22.04
+            args: ""
+            rust_targets: ""
+          - platform: windows-latest
+            args: ""
+            rust_targets: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Linux packaging dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            rpm
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build bundles and publish the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "NovaMind v__VERSION__"
+          releaseBody: |
+            NovaMind __VERSION__ — Your intelligence. Your machine. Your freedom.
+
+            A lightweight, local-first AI assistant: streaming chat with local models,
+            research with validated citations, a private document library, tasks,
+            and approval-gated automation.
+
+            **Downloads**
+            - Windows: `.exe` (NSIS installer) or `.msi`
+            - macOS: universal `.dmg` (Apple silicon + Intel)
+            - Linux: `.AppImage`, `.deb` or `.rpm`
+
+            **These builds are unsigned.** Windows SmartScreen will warn and macOS
+            Gatekeeper will refuse the first launch; on macOS, right-click the app and
+            choose Open, or run `xattr -dr com.apple.quarantine /Applications/NovaMind.app`.
+
+            No account, no telemetry, no paid tier. Bring a model: Ollama, LM Studio,
+            llama.cpp, vLLM or Jan. Without one, the app still works with your own
+            documents and tools.
+
+            See the README for the security model and known limitations.
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

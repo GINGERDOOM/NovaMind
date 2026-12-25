@@ -68,6 +68,21 @@ privilege. NovaMind takes the opposite position:
 
 ## Install and run
 
+### Prebuilt packages
+
+[**Download the latest release →**](https://github.com/GINGERDOOM/NovaMind/releases/latest)
+
+| Platform | Package |
+| --- | --- |
+| Windows 10/11 | `.exe` installer (NSIS) or `.msi` |
+| macOS 12+ | universal `.dmg` (Apple silicon + Intel) |
+| Linux | `.AppImage`, `.deb` or `.rpm` |
+
+The builds are produced by GitHub Actions from this repository and are **unsigned**:
+Windows SmartScreen will warn, and macOS Gatekeeper needs a right-click → Open (or
+`xattr -dr com.apple.quarantine /Applications/NovaMind.app`) on first launch. Building from
+source is always an option — see below.
+
 ### Requirements
 
 - **Windows 10/11**, macOS 12+ or a modern Linux desktop with WebKitGTK.
