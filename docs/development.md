@@ -61,8 +61,11 @@ npm run tauri -- build --target universal-apple-darwin
 ```
 
 Releases are built by [`.github/workflows/release.yml`](../.github/workflows/release.yml) on
-a `v*` tag. It builds all three platforms and attaches the packages to a GitHub Release, so no
-cross-compilation is needed locally.
+a `v*` tag: Windows installers and Linux packages are attached to a GitHub Release
+automatically. macOS is built by the dispatch-only
+[`macos-build.yml`](../.github/workflows/macos-build.yml) workflow (or locally with the
+command above) because this account currently has no GitHub-hosted macOS runners — its macOS
+jobs are cancelled while queued.
 
 ## Windows without Visual Studio
 

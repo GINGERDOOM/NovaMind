@@ -13,11 +13,13 @@ jobs:
   release:
     strategy:
       fail-fast: false
+      # macOS is intentionally not in this matrix: the repository owner's account
+      # has no GitHub-hosted macOS runner available (jobs cancel while queued).
+      # Build the dmg on a Mac with `npm run tauri -- build --target
+      # universal-apple-darwin`, or run the "macOS package" workflow once a macOS
+      # runner is available.
       matrix:
         include:
-          - platform: macos-latest
-            args: "--target universal-apple-darwin"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
           - platform: ubuntu-22.04
             args: ""
             rust_targets: ""

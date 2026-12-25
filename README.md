@@ -75,7 +75,7 @@ privilege. NovaMind takes the opposite position:
 | Platform | Package |
 | --- | --- |
 | Windows 10/11 | `.exe` installer (NSIS) or `.msi` |
-| macOS 12+ | universal `.dmg` (Apple silicon + Intel) |
+| macOS 12+ | universal `.dmg` — build from source on a Mac (see below); no prebuilt dmg is published yet because GitHub-hosted macOS runners are unavailable to this account |
 | Linux | `.AppImage`, `.deb` or `.rpm` |
 
 The builds are produced by GitHub Actions from this repository and are **unsigned**:
