@@ -348,8 +348,8 @@ pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) 
     };
     let automation = get(state, &automation_id)?;
 
-    for index in (resume_at.max(0) as usize)..automation.steps.len() {
-        let step = &automation.steps[index];
+    let start = resume_at.max(0) as usize;
+    for (index, step) in automation.steps.iter().enumerate().skip(start) {
         let label = if step.label.is_empty() {
             tools::catalog(state)
                 .iter()
