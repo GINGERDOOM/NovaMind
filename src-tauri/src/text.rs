@@ -158,8 +158,8 @@ const MULTILINGUAL_STOPWORDS: &[&str] = &[
     // Italian
     "il", "lo", "gli", "di", "del", "e", "che", "in", "per", "con", "senza", "è", "sono", "come",
     "più", "ma", "suoi", "questa", "sul", // Portuguese
-    "os", "as", "um", "uma", "do", "da", "dos", "das", "e", "ou", "que", "em", "para", "com", "sem",
-    "é", "são", "como", "mais", "mas", "seus", "esta", "sobre", // Dutch
+    "os", "as", "um", "uma", "do", "da", "dos", "das", "e", "ou", "que", "em", "para", "com",
+    "sem", "é", "são", "como", "mais", "mas", "seus", "esta", "sobre", // Dutch
     "de", "het", "een", "en", "of", "dat", "in", "voor", "met", "zonder", "is", "zijn", "als",
     "meer", "maar", "zijn", "deze", "op", "van", "naar",
 ];
