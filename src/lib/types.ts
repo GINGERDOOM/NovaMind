@@ -36,6 +36,16 @@ export interface Settings {
   roots: string[];
   confirmDestructive: boolean;
   automationConcurrency: number;
+  backupAuto: boolean;
+  backupEveryDays: number;
+  backupKeep: number;
+  pluginsEnabled: boolean;
+  pluginTrustedKeys: string[];
+  ocrEnabled: boolean;
+  ocrLanguages: string;
+  notificationsEnabled: boolean;
+  keepInTray: boolean;
+  speakReplies: boolean;
   onboardingDone: boolean;
   lastSection: Section;
 }
@@ -119,6 +129,9 @@ export interface Document {
   addedAt: string;
   chunks: number;
   embeddingModel: string | null;
+  sourcePath: string | null;
+  sourceMtime: number | null;
+  stale: boolean;
 }
 
 export interface SearchHit {
@@ -136,6 +149,7 @@ export interface ImportReport {
   skipped: string[];
   failed: string[];
   embedded: number;
+  ocred: number;
 }
 
 export interface ChecklistItem {
@@ -171,10 +185,19 @@ export type Trigger =
   | { kind: "interval"; minutes: number }
   | { kind: "daily"; time: string };
 
+export interface StepCondition {
+  contains?: string | null;
+  equals?: string | null;
+  notEmpty?: boolean;
+}
+
 export interface Step {
   tool: string;
   args: Record<string, unknown>;
   label: string;
+  when?: StepCondition | null;
+  retries: number;
+  retryDelaySecs: number;
 }
 
 export interface Automation {
@@ -345,4 +368,50 @@ export interface DataSummary {
 export interface AppError {
   kind: string;
   message: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  createdAt: string;
+  conversationCount: number;
+}
+
+export interface PluginArg {
+  name: string;
+  label: string;
+  kind: "text" | "path" | "number" | "bool";
+  required: boolean;
+  placeholder: string | null;
+}
+
+export interface PluginTool {
+  pluginId: string;
+  pluginName: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  args: PluginArg[];
+  verified: boolean;
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  permissions: string[];
+  verified: boolean;
+  enabled: boolean;
+  installedAt: string;
+  tools: PluginTool[];
+  signature: string | null;
+}
+
+export interface BackupRecord {
+  id: string;
+  path: string;
+  bytes: number;
+  encrypted: boolean;
+  createdAt: string;
 }

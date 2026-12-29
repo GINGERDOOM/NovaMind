@@ -17,7 +17,9 @@ export function KnowledgeView() {
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   const [summary, setSummary] = useState<{ doc: Document; text: string; method: string } | null>(null);
   const [summarising, setSummarising] = useState<string | null>(null);
+  const [busyDoc, setBusyDoc] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Document | null>(null);
+  const [ocrInfo, setOcrInfo] = useState<{ tesseract: boolean; pdftoppm: boolean } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -30,6 +32,12 @@ export function KnowledgeView() {
   useEffect(() => {
     void load();
   }, [load, dataVersion]);
+
+  useEffect(() => {
+    void call<{ tesseract: boolean; pdftoppm: boolean }>("ocr_availability")
+      .then(setOcrInfo)
+      .catch(() => setOcrInfo(null));
+  }, []);
 
   useEffect(() => {
     let dispose: (() => void) | undefined;
@@ -50,6 +58,7 @@ export function KnowledgeView() {
       const report = await call<ImportReport>("knowledge_import", { paths: files });
       const parts = [
         report.imported.length ? `${report.imported.length} imported` : null,
+        report.ocred ? `${report.ocred} via OCR` : null,
         report.skipped.length ? `${report.skipped.length} already in the library` : null,
         report.failed.length ? `${report.failed.length} failed` : null,
       ].filter(Boolean);
@@ -77,6 +86,45 @@ export function KnowledgeView() {
       setHits(await call<SearchHit[]>("knowledge_search", { query: query.trim(), limit: 15 }));
     } catch (error) {
       toast("error", errorMessage(error));
+    }
+  };
+
+  const reindex = async (doc: Document) => {
+    setBusyDoc(doc.id);
+    try {
+      await call("knowledge_reindex", { id: doc.id });
+      toast("ok", `Re-indexed “${doc.title}”.`);
+      await load();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    } finally {
+      setBusyDoc(null);
+    }
+  };
+
+  const refreshEmbeddings = async (doc: Document) => {
+    setBusyDoc(doc.id);
+    try {
+      const count = await call<number>("knowledge_refresh_embeddings", { id: doc.id });
+      toast("ok", count ? `Embedded ${count} passage(s).` : "No embedding model configured.");
+      await load();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    } finally {
+      setBusyDoc(null);
+    }
+  };
+
+  const refreshAll = async () => {
+    setBusyDoc("all");
+    try {
+      const count = await call<number>("knowledge_refresh_all");
+      toast("ok", count ? `Refreshed ${count} passage(s).` : "No embedding model configured.");
+      await load();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    } finally {
+      setBusyDoc(null);
     }
   };
 
@@ -118,11 +166,29 @@ export function KnowledgeView() {
               {documents.length} {documents.length === 1 ? "document" : "documents"} · {totalChunks} passages ·{' '}
               {formatBytes(totalBytes)} stored · {embedded} semantically indexed
             </p>
+            {ocrInfo && (
+              <p className="field-hint" style={{ marginTop: 4 }}>
+                OCR: Tesseract {ocrInfo.tesseract ? "found" : "missing"} · Poppler{" "}
+                {ocrInfo.pdftoppm ? "found" : "missing"} — enable it in Settings → Extensions.
+              </p>
+            )}
           </div>
-          <button type="button" className="btn primary" onClick={() => void importFiles()} disabled={importing}>
-            {importing ? <span className="spinner" /> : <Icon name="upload" size={15} />}
-            {importing ? "Importing…" : "Import documents"}
-          </button>
+          <div className="row">
+            <button
+              type="button"
+              className="btn ghost"
+              title="Re-embed every document"
+              onClick={() => void refreshAll()}
+              disabled={busyDoc === "all"}
+            >
+              {busyDoc === "all" ? <span className="spinner" /> : <Icon name="refresh" size={14} />}
+              Refresh index
+            </button>
+            <button type="button" className="btn primary" onClick={() => void importFiles()} disabled={importing}>
+              {importing ? <span className="spinner" /> : <Icon name="upload" size={15} />}
+              {importing ? "Importing…" : "Import documents"}
+            </button>
+          </div>
         </div>
         {progress && (
           <div style={{ marginTop: 14 }}>
@@ -224,7 +290,13 @@ export function KnowledgeView() {
                           <div className="row-sub">
                             {doc.pages > 1 ? `${doc.pages} pages · ` : ""}
                             {doc.embeddingModel ? "semantic index" : "keyword index"}
+                            {doc.sourcePath ? " · source tracked" : ""}
                           </div>
+                          {doc.stale && (
+                            <span className="badge stale-badge" style={{ marginTop: 4 }}>
+                              original changed
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -234,6 +306,26 @@ export function KnowledgeView() {
                     <td title={formatDateTime(doc.addedAt)}>{relativeTime(doc.addedAt)}</td>
                     <td>
                       <div className="row" style={{ gap: 2, justifyContent: "flex-end" }}>
+                        {doc.sourcePath && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="Re-index from the original file"
+                            onClick={() => void reindex(doc)}
+                            disabled={busyDoc === doc.id}
+                          >
+                            {busyDoc === doc.id ? <span className="spinner" /> : <Icon name="refresh" size={14} />}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="Refresh embeddings"
+                          onClick={() => void refreshEmbeddings(doc)}
+                          disabled={busyDoc === doc.id}
+                        >
+                          <Icon name="zap" size={14} />
+                        </button>
                         <button
                           type="button"
                           className="icon-btn"

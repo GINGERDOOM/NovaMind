@@ -20,3 +20,6 @@ Thumbs.db
 # Test and coverage output
 coverage/
 *.log
+
+# Local screenshot scratch
+.tmp-shots/

@@ -75,17 +75,20 @@ jobs:
             NovaMind __VERSION__ — Your intelligence. Your machine. Your freedom.
 
             A lightweight, local-first AI assistant: streaming chat with local models,
-            research with validated citations, a private document library, tasks,
-            and approval-gated automation.
+            research with validated citations, a private document library, projects,
+            tasks, deeper automation, signed plugins, optional local OCR, tray mode,
+            native notifications and speech output.
 
             **Downloads**
             - Windows: `.exe` (NSIS installer) or `.msi`
-            - macOS: universal `.dmg` (Apple silicon + Intel)
             - Linux: `.AppImage`, `.deb` or `.rpm`
+            - macOS: no prebuilt package is attached yet — build it from source on a Mac
+              (`npm run tauri -- build --target universal-apple-darwin`). The macOS
+              workflow is in the repository and runs as soon as a macOS runner exists.
 
-            **These builds are unsigned.** Windows SmartScreen will warn and macOS
-            Gatekeeper will refuse the first launch; on macOS, right-click the app and
-            choose Open, or run `xattr -dr com.apple.quarantine /Applications/NovaMind.app`.
+            **These builds are unsigned.** Windows SmartScreen will warn; on macOS,
+            right-click the app and choose Open, or run
+            `xattr -dr com.apple.quarantine /Applications/NovaMind.app`.
 
             No account, no telemetry, no paid tier. Bring a model: Ollama, LM Studio,
             llama.cpp, vLLM or Jan. Without one, the app still works with your own

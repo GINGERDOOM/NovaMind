@@ -44,6 +44,18 @@ pub struct Settings {
     pub confirm_destructive: bool,
     pub automation_concurrency: i64,
 
+    // Automation, backups and extensions
+    pub backup_auto: bool,
+    pub backup_every_days: i64,
+    pub backup_keep: i64,
+    pub plugins_enabled: bool,
+    pub plugin_trusted_keys: Vec<String>,
+    pub ocr_enabled: bool,
+    pub ocr_languages: String,
+    pub notifications_enabled: bool,
+    pub keep_in_tray: bool,
+    pub speak_replies: bool,
+
     // Housekeeping
     pub onboarding_done: bool,
     pub last_section: String,
@@ -77,6 +89,16 @@ impl Default for Settings {
             roots: Vec::new(),
             confirm_destructive: true,
             automation_concurrency: 1,
+            backup_auto: false,
+            backup_every_days: 7,
+            backup_keep: 4,
+            plugins_enabled: false,
+            plugin_trusted_keys: Vec::new(),
+            ocr_enabled: false,
+            ocr_languages: "eng".into(),
+            notifications_enabled: false,
+            keep_in_tray: false,
+            speak_replies: false,
             onboarding_done: false,
             last_section: "home".into(),
         }
@@ -167,6 +189,28 @@ impl Settings {
         if self.privacy_mode == "strict" {
             self.cloud_enabled = false;
         }
+        self.backup_every_days = self.backup_every_days.clamp(1, 90);
+        self.backup_keep = self.backup_keep.clamp(1, 52);
+        self.ocr_languages = self
+            .ocr_languages
+            .split(['+', ',', ' '])
+            .map(|part| part.trim())
+            .filter(|part| {
+                !part.is_empty()
+                    && part.len() <= 8
+                    && part.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        if self.ocr_languages.is_empty() {
+            self.ocr_languages = "eng".into();
+        }
+        self.plugin_trusted_keys = self
+            .plugin_trusted_keys
+            .iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
         if !matches!(
             self.last_section.as_str(),
             "home"

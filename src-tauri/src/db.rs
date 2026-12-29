@@ -199,6 +199,35 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL
     );
     "#,
+    // v2 — v1.0: project index, document sources, plugins, backup history
+    r#"
+    CREATE INDEX idx_conversations_project ON conversations(project_id);
+    ALTER TABLE documents ADD COLUMN source_path TEXT;
+    ALTER TABLE documents ADD COLUMN source_mtime INTEGER;
+
+    CREATE TABLE plugins (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        description TEXT NOT NULL,
+        path TEXT NOT NULL,
+        permissions TEXT NOT NULL,
+        manifest TEXT NOT NULL,
+        signature TEXT,
+        verified INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        installed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE backups (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        encrypted INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_backups_created ON backups(created_at DESC);
+    "#,
 ];
 
 pub fn open(path: &Path) -> AppResult<Connection> {

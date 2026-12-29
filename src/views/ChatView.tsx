@@ -6,7 +6,7 @@ import { useApp } from "../state/AppProvider";
 import { Composer } from "../components/Composer";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
-import type { Conversation, ConversationDetail, Message, SourceRef } from "../lib/types";
+import type { Conversation, ConversationDetail, Message, Project, SourceRef } from "../lib/types";
 
 const starterPrompts = [
   { title: "Summarise a document", prompt: "Summarise the key points of the document I attach, and list anything unclear.", icon: "document" as const },
@@ -71,6 +71,11 @@ export function ChatView() {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [projectDialog, setProjectDialog] = useState<"new" | "manage" | null>(null);
+  const [projectName, setProjectName] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const initialised = useRef(false);
 
@@ -84,6 +89,14 @@ export function ChatView() {
       return [];
     }
   }, [toast]);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      setProjects(await call<Project[]>("projects_list"));
+    } catch {
+      /* projects are an organisational aid; ignore transient failures */
+    }
+  }, []);
 
   const loadDetail = useCallback(
     async (id: string) => {
@@ -116,6 +129,10 @@ export function ChatView() {
   }, [activeConversationId, loadDetail, chatVersion]);
 
   useEffect(() => {
+    void loadProjects();
+  }, [loadProjects, dataVersion, chatVersion]);
+
+  useEffect(() => {
     const node = threadRef.current;
     if (!node) return;
     node.scrollTop = node.scrollHeight;
@@ -138,13 +155,17 @@ export function ChatView() {
   );
 
   const filtered = useMemo(() => {
+    const inProject =
+      projectFilter === "all"
+        ? conversations
+        : conversations.filter((conversation) => conversation.projectId === projectFilter);
     const needle = filter.trim().toLowerCase();
-    if (!needle) return conversations;
-    return conversations.filter(
+    if (!needle) return inProject;
+    return inProject.filter(
       (conversation) =>
         conversation.title.toLowerCase().includes(needle) || conversation.preview.toLowerCase().includes(needle),
     );
-  }, [conversations, filter]);
+  }, [conversations, filter, projectFilter]);
 
   const isStreamingHere = streaming?.conversationId === activeConversationId;
 
@@ -155,6 +176,9 @@ export function ChatView() {
       id = conversation.id;
       openConversation(id);
       setDetail({ conversation, messages: [] });
+      if (projectFilter !== "all") {
+        await call("conversation_set_project", { id, projectId: projectFilter }).catch(() => undefined);
+      }
       await loadConversations();
     }
     await sendChat(id, text, attachments);
@@ -206,6 +230,34 @@ export function ChatView() {
     }
   };
 
+  const saveProject = async () => {
+    if (!projectName.trim()) return;
+    try {
+      if (renamingId) {
+        await call("project_rename", { id: renamingId, name: projectName.trim() });
+      } else {
+        await call("project_create", { name: projectName.trim() });
+      }
+      setProjectName("");
+      setRenamingId(null);
+      await loadProjects();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const removeProject = async (project: Project) => {
+    try {
+      await call("project_delete", { id: project.id });
+      if (projectFilter === project.id) setProjectFilter("all");
+      await loadProjects();
+      await loadConversations();
+      if (activeConversationId) await loadDetail(activeConversationId);
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
   const messages: Message[] = detail?.messages ?? [];
 
   return (
@@ -223,6 +275,34 @@ export function ChatView() {
               placeholder="Search conversations"
               aria-label="Search conversations"
             />
+          </div>
+          <div className="project-row">
+            <button
+              type="button"
+              className={`chip${projectFilter === "all" ? " info" : ""}`}
+              onClick={() => setProjectFilter("all")}
+            >
+              All
+            </button>
+            {projects.map((project) => (
+              <button
+                key={project.id}
+                type="button"
+                className={`chip${projectFilter === project.id ? " info" : ""}`}
+                title={`${project.conversationCount} conversation(s)`}
+                onClick={() => setProjectFilter(project.id)}
+              >
+                <Icon name="folder" size={11} /> {project.name}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="icon-btn"
+              title="Projects"
+              onClick={() => setProjectDialog("manage")}
+            >
+              <Icon name="settings" size={13} />
+            </button>
           </div>
         </div>
         <div className="chat-list-scroll">
@@ -287,6 +367,31 @@ export function ChatView() {
             </p>
           </div>
           <div className="row">
+            {selected && (
+              <select
+                className="select sm"
+                style={{ width: 140 }}
+                value={selected.projectId ?? ""}
+                title="Project"
+                aria-label="Project"
+                onChange={async (event) => {
+                  await call("conversation_set_project", {
+                    id: selected.id,
+                    projectId: event.target.value || null,
+                  }).catch((error) => toast("error", errorMessage(error)));
+                  await loadConversations();
+                  await loadProjects();
+                  await loadDetail(selected.id);
+                }}
+              >
+                <option value="">No project</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <span className={`chip ${activeModelLocal ? "ok" : "cloud"}`}>
               <span className="dot" /> {activeModelLabel}
             </span>
@@ -371,6 +476,27 @@ export function ChatView() {
                           >
                             <Icon name="copy" size={12} />
                           </button>
+                          {settings.speakReplies && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Read aloud (local system voice)"
+                              onClick={() => {
+                                if (!("speechSynthesis" in window)) {
+                                  toast("error", "This webview has no speech synthesis.");
+                                  return;
+                                }
+                                window.speechSynthesis.cancel();
+                                const utterance = new SpeechSynthesisUtterance(
+                                  message.content.replace(/[#*_`>\[\]]/g, " "),
+                                );
+                                utterance.rate = 1.02;
+                                window.speechSynthesis.speak(utterance);
+                              }}
+                            >
+                              <Icon name="eye" size={12} />
+                            </button>
+                          )}
                         </div>
                       </>
                     )}
@@ -428,6 +554,77 @@ export function ChatView() {
           />
         </div>
       </section>
+
+      {projectDialog && (
+        <Modal
+          title="Projects"
+          subtitle="Group conversations by topic or client. Projects are just folders — nothing leaves this machine."
+          onClose={() => setProjectDialog(null)}
+          footer={
+            <button type="button" className="btn" onClick={() => setProjectDialog(null)}>
+              Done
+            </button>
+          }
+        >
+          <div className="quick-add">
+            <input
+              className="input"
+              placeholder={renamingId ? "New name" : "New project name"}
+              value={projectName}
+              onChange={(event) => setProjectName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void saveProject();
+                if (event.key === "Escape") {
+                  setRenamingId(null);
+                  setProjectName("");
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!projectName.trim()}
+              onClick={() => void saveProject()}
+            >
+              {renamingId ? "Rename" : "Create"}
+            </button>
+          </div>
+          <div className="list">
+            {projects.map((project) => (
+              <div className="list-row" key={project.id}>
+                <span className="row-main">
+                  <span className="row-title">{project.name}</span>
+                  <span className="row-sub">{project.conversationCount} conversation(s)</span>
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Rename project"
+                  onClick={() => {
+                    setRenamingId(project.id);
+                    setProjectName(project.name);
+                  }}
+                >
+                  <Icon name="edit" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn danger"
+                  title="Delete project"
+                  onClick={() => void removeProject(project)}
+                >
+                  <Icon name="trash" size={14} />
+                </button>
+              </div>
+            ))}
+            {projects.length === 0 && (
+              <p className="field-hint" style={{ padding: "10px 4px" }}>
+                No projects yet. Conversations stay unfiled until you add them.
+              </p>
+            )}
+          </div>
+        </Modal>
+      )}
 
       {renameOpen && selected && (
         <Modal

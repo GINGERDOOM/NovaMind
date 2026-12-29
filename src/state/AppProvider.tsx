@@ -112,6 +112,16 @@ const fallbackSettings: Settings = {
   roots: [],
   confirmDestructive: true,
   automationConcurrency: 1,
+  backupAuto: false,
+  backupEveryDays: 7,
+  backupKeep: 4,
+  pluginsEnabled: false,
+  pluginTrustedKeys: [],
+  ocrEnabled: false,
+  ocrLanguages: "eng",
+  notificationsEnabled: false,
+  keepInTray: false,
+  speakReplies: false,
   onboardingDone: false,
   lastSection: "home",
 };
@@ -146,6 +156,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const dismissToast = useCallback((id: number) => {
     setToasts((current) => current.filter((item) => item.id !== id));
+  }, []);
+
+  const notify = useCallback(async (title: string, body: string) => {
+    if (!settingsRef.current.notificationsEnabled) return;
+    try {
+      const api = await import("@tauri-apps/plugin-notification");
+      let granted = await api.isPermissionGranted();
+      if (!granted) granted = (await api.requestPermission()) === "granted";
+      if (granted) api.sendNotification({ title, body });
+    } catch {
+      /* notifications are optional; the in-app toast still shows */
+    }
   }, []);
 
   const load = useCallback(async () => {
@@ -405,15 +427,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     register(
       on<{ task: { title: string } }>("task:due", (payload) => {
         toast("info", `Reminder: ${payload.task.title}`);
+        void notify("NovaMind reminder", payload.task.title);
         void refreshCounts();
       }),
     );
 
     register(
       on<{ status: string }>("automation:done", (payload) => {
-        if (payload.status === "failed") toast("error", "An automation run failed. Open Automations to see why.");
-        else if (payload.status === "ok") toast("ok", "Automation finished.");
+        if (payload.status === "failed") {
+          toast("error", "An automation run failed. Open Automations to see why.");
+          void notify("NovaMind automation failed", "Open Automations to see the run log.");
+        } else if (payload.status === "ok") {
+          toast("ok", "Automation finished.");
+          void notify("NovaMind automation finished", "Every step completed.");
+        } else if (payload.status === "cancelled") {
+          toast("info", "Automation cancelled.");
+        }
         void refreshCounts();
+      }),
+    );
+
+    register(
+      on<{ path: string; encrypted: boolean }>("backup:done", (payload) => {
+        toast("ok", `Scheduled backup created: ${payload.path}`);
+        void notify("NovaMind backup complete", payload.path);
       }),
     );
 
@@ -428,7 +465,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [load, refreshApprovals, refreshCounts, toast]);
+  }, [load, notify, refreshApprovals, refreshCounts, toast]);
 
   // Theme and accessibility attributes ---------------------------------------
   useEffect(() => {

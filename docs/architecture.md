@@ -82,6 +82,14 @@ Results are merged with reciprocal rank fusion. Without embeddings the app is ke
 and says so. Chunking keeps page numbers when the extractor provides form-feed separators
 (PDF), so citations can say "p. 12".
 
+Tokenisation uses language-neutral rules: a multilingual stop-word list and ASCII-only
+folding, so accented text is not silently dropped. Research prompts cap the total reference
+budget so many long pages cannot push out the question.
+
+Imports record the source path, size and modification time. Re-index compares those values
+and only re-extracts changed files; embeddings can be refreshed per document or in one pass
+over the library.
+
 ## Research and citations
 
 Search providers are replaceable: Searx (JSON), DuckDuckGo HTML (no key) and Wikipedia
@@ -106,14 +114,45 @@ The approval record stores the exact tool and arguments, a human-readable previe
 expiry. `approvals_approve` is the only function that executes risky work. The UI cannot
 bypass this: calling the tool directly just creates another approval request.
 
+The catalogue is built from the built-in tools plus the enabled plugins. A plugin tool is
+named `plugin.<id>.<tool>` and carries an `approval` risk unconditionally; it runs in a
+separate process with a JSON-over-stdio protocol. The host never passes it a database handle,
+and `path` arguments are resolved through the same path guard as built-in tools.
+
+## Extensions: plugins and OCR
+
+`plugins.rs` validates a manifest (id/version format, entry command on the allowlist, tool
+names, argument kinds, declared permissions), optionally verifies `plugin.json.sig` as an
+Ed25519 signature over the exact manifest bytes against user-trusted keys, copies the folder
+into `plugins/<id>/`, records it in the `plugins` table, and exposes each declared tool in
+the catalogue. Execution is a child process, one request in, one response out, with a
+timeout and captured stderr.
+
+`ocr.rs` is deliberately small: it detects `tesseract` and `pdftoppm`, sanitises the language
+list, rasterises PDF pages to a temp folder, and feeds the images to Tesseract. It never
+bundles or downloads an engine. The Knowledge importer calls it only when the extracted text
+is empty and OCR is enabled.
+
 ## Automations
 
 A run is a row with a JSON log. Steps execute sequentially using the same preparation and
 approval code as the UI. When a step needs approval the run is marked
 `awaiting_approval`, its `resume_at` index is stored, and the scheduler moves on. Approving
-executes that step and resumes the run from the next index. A failing step stops the run and
-records why. The scheduler ticks every 20 seconds, respects the concurrency setting, and
-advances `next_run_at` even if a run fails so a broken automation cannot spin.
+executes that step and resumes the run from the next index. A failing step is retried up to
+its configured policy, then stops the run and records why. Conditions are evaluated against
+the previous step's text output before a step runs; an unmet condition marks the step skipped
+and the run continues. Cancellation sets a flag that is checked between steps and terminates a
+running script. Definitions export as a bundle or a single file and are validated on import.
+The scheduler ticks every 20 seconds, respects the concurrency setting, and advances
+`next_run_at` even if a run fails so a broken automation cannot spin.
+
+## Tray, notifications and backups
+
+With `keepInTray` on, closing the window hides it instead of exiting; the scheduler and the
+backup timer keep running. The tray menu restores the window or quits. Notifications go
+through `tauri-plugin-notification`, are requested from the frontend once, and are sent only
+when `notificationsEnabled` is set. Scheduled backups are due-checked by the same scheduler,
+recorded in the `backups` table and pruned to the configured retention count.
 
 ## Frontend
 
@@ -124,14 +163,14 @@ advances `next_run_at` even if a run fails so a broken automation cannot spin.
   `dangerouslySetInnerHTML`.
 * Streaming state lives in `AppProvider`, so leaving the Chat view does not cancel a reply;
   the sidebar shows that it is still generating.
-* Every visible control either works or is explicitly marked unavailable (for example the
-  plugin section states that plugins are not implemented yet).
+* Every visible control either works or is explicitly marked unavailable (for example OCR
+  shows "Tesseract missing" when no engine is installed).
 
 ## Testing strategy
 
 | Layer | What is covered |
 | --- | --- |
-| Rust unit tests (51) | path guard, URL guard, HTML extraction, redaction, chunking, BM25, hybrid search, encryption round-trip, citation sanitising, task rules, automation validation, provider parsing |
+| Rust unit tests (63) | path guard, URL guard, HTML extraction, redaction, chunking, BM25, hybrid search, encryption round-trip, citation sanitising, task rules, automation validation and retries, provider parsing, plugin manifest validation and a real plugin install/run, OCR detection, project assignment, CSV tables |
 | Frontend unit tests | Markdown parsing and safe rendering, formatting helpers |
 | Runtime self-test | migrations, settings, conversation persistence, indexing/search, backup format, tool catalogue, citation safety |
 | Manual | UI flows verified in the built app and captured in `docs/screenshots` |

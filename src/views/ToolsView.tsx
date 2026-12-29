@@ -10,7 +10,7 @@ import type { Note, ScriptEntry, ToolInfo, ToolOutcome } from "../lib/types";
 type Tab = "tools" | "notes" | "scripts";
 
 export function ToolsView() {
-  const { toast, dataVersion, reveal } = useApp();
+  const { toast, dataVersion, reveal, refreshApprovals } = useApp();
   const [tab, setTab] = useState<Tab>("tools");
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [activeTool, setActiveTool] = useState<ToolInfo | null>(null);
@@ -68,6 +68,7 @@ export function ToolsView() {
       if (outcome.needsApproval) {
         toast("info", "Paused for approval. Confirm the action to continue.");
         setActiveTool(null);
+        await refreshApprovals();
         return;
       }
       setOutput({ tool: activeTool.name, outcome });
@@ -298,8 +299,10 @@ export function ToolsView() {
                             tool: "script.run",
                             args: { script_id: script.id },
                           });
-                          if (outcome.needsApproval) toast("info", "Approval requested.");
-                          else setOutput({ tool: "script.run", outcome });
+                          if (outcome.needsApproval) {
+                            toast("info", "Approval requested.");
+                            await refreshApprovals();
+                          } else setOutput({ tool: "script.run", outcome });
                         } catch (error) {
                           toast("error", errorMessage(error));
                         }

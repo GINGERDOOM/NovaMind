@@ -35,9 +35,9 @@ Backend:
 
 ```bash
 cd src-tauri
-cargo test                    # 50 unit tests
+cargo test                    # 63 unit tests, including a real plugin run
 cargo run -- --selftest       # headless runtime checks (8)
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -92,8 +92,12 @@ never touches your real data.
 ## Project conventions
 
 - **Rust**: one module per concern (`chat`, `knowledge`, `research`, `tools`, `automations`,
-  `backup`, `security`). Commands live next to the logic they expose. Every path goes through
-  `security::resolve_within`; every outbound URL goes through `security::check_url`.
+  `backup`, `plugins`, `ocr`, `projects`, `security`). Commands live next to the logic they
+  expose. Every path goes through `security::resolve_within`; every outbound URL goes through
+  `security::check_url`.
+- **Schema**: migrations are forward-only in `db.rs`. Add a new numbered migration, never edit
+  an old one; bump the constant and add a test that opens an old database and reads the new
+  columns.
 - **TypeScript**: views compose components; all backend access goes through `src/lib/api.ts`.
   Never call `invoke` directly from a view.
 - **CSS**: tokens in `src/styles/base.css`, shared components in `ui.css`, page-specific rules
@@ -102,17 +106,6 @@ never touches your real data.
   `dangerouslySetInnerHTML`.
 - **Errors**: return `AppError { kind, message }` from commands; messages must tell the user
   what to do next. Never leak secrets or full paths of unauthorised files.
-
-## Screenshots
-
-The screenshots in `docs/screenshots` were captured from the running Windows build with
-`tools/capture.ps1`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools/capture.ps1 -Out docs/screenshots/01-home.png
-```
-
-The script uses `PrintWindow` with `PW_RENDERFULLCONTENT`, which includes WebView2 content.
 
 ## Adding a tool
 
@@ -125,3 +118,57 @@ The script uses `PrintWindow` with `PW_RENDERFULLCONTENT`, which includes WebVie
    catalogue.
 
 Risky tools are automatically approval-gated; do not add a bypass.
+
+When a view calls `tool_run` directly, it must refresh approvals when the outcome says
+`needsApproval` — otherwise the global approval dialog never opens. `ToolsView` does this for
+the tool dialog and the script list.
+
+## Writing a plugin
+
+The smallest plugin is a folder with `plugin.json` and a script. See
+[`examples/plugins/word-count`](../examples/plugins/word-count) for a complete, reviewed
+example.
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "word_count",
+  "name": "Word count",
+  "version": "1.0.0",
+  "description": "Counts words, lines and characters.",
+  "entry": { "command": "python", "args": ["main.py"], "timeoutSecs": 30 },
+  "permissions": ["files.read"],
+  "tools": [
+    { "name": "count", "description": "Counts a file.",
+      "args": [{ "name": "path", "label": "Text file", "kind": "path", "required": true }] }
+  ]
+}
+```
+
+The process receives one JSON request on stdin and must write one JSON response on stdout:
+
+```json
+{"apiVersion":1,"tool":"count","args":{"path":"..."},"permissions":["files.read"]}
+{"ok":true,"summary":"4 words, 1 line","data":{"words":4}}
+```
+
+Rules enforced by the host: `command` must be `python`, `node` or `powershell`; `tool` names
+must be unique inside the plugin; `path` arguments are resolved against approved roots; the
+process is killed at the timeout; stderr is captured (truncated) and shown on failure; every
+run is approval-gated and audited. See [docs/data-flow.md](data-flow.md#6a-plugins) for the
+flow and [SECURITY.md](../SECURITY.md) for what is *not* enforced.
+
+To sign a manifest, produce `plugin.json.sig` containing the base64 Ed25519 signature over
+the exact bytes of `plugin.json`, and add your public key (base64) in Settings → Extensions →
+Trusted signing keys. Any change to the manifest invalidates the signature.
+
+## Screenshots
+
+The screenshots in `docs/screenshots` were captured from the running Windows build with
+`tools/capture.ps1`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/capture.ps1 -Out docs/screenshots/01-home.png
+```
+
+The script uses `PrintWindow` with `PW_RENDERFULLCONTENT`, which includes WebView2 content.

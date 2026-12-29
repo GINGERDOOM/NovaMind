@@ -1769,3 +1769,55 @@
 .inline-field {
   white-space: nowrap;
 }
+
+/* Project chips above the conversation list */
+.project-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 58px;
+  overflow-y: auto;
+}
+
+.project-row .chip {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Plugin and extension cards */
+.plugin-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  background: rgba(8, 13, 23, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.plugin-card .row-title {
+  font-size: 0.88rem;
+}
+
+.permission-list {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.permission-pill {
+  font-size: 0.69rem;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.stale-badge {
+  color: var(--warn);
+  border-color: rgba(251, 191, 36, 0.35);
+  background: var(--warn-soft);
+}

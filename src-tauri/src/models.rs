@@ -68,6 +68,11 @@ pub struct Document {
     pub added_at: String,
     pub chunks: i64,
     pub embedding_model: Option<String>,
+    /// Original file the document was imported from, when it still exists.
+    pub source_path: Option<String>,
+    pub source_mtime: Option<i64>,
+    /// True when the original file has changed since it was imported.
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,7 +120,7 @@ pub enum Trigger {
     Daily { time: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Step {
     pub tool: String,
@@ -123,6 +128,49 @@ pub struct Step {
     pub args: Value,
     #[serde(default)]
     pub label: String,
+    /// Optional condition evaluated against the previous step's output.
+    #[serde(default)]
+    pub when: Option<StepCondition>,
+    /// Extra attempts after a failure (0 = no retry).
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub retry_delay_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StepCondition {
+    pub contains: Option<String>,
+    pub equals: Option<String>,
+    pub not_empty: bool,
+}
+
+impl StepCondition {
+    pub fn is_empty(&self) -> bool {
+        self.contains.is_none() && self.equals.is_none() && !self.not_empty
+    }
+
+    /// Conditions only ever match on text the previous step produced.
+    pub fn matches(&self, previous: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if self.not_empty && previous.trim().is_empty() {
+            return false;
+        }
+        if let Some(needle) = &self.contains {
+            if !previous.to_lowercase().contains(&needle.to_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(expected) = &self.equals {
+            if previous.trim() != expected.trim() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,4 +374,61 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
     pub failed: Vec<String>,
     pub embedded: usize,
+    pub ocred: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub conversation_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginArg {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub required: bool,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTool {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub name: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    pub args: Vec<PluginArg>,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    pub verified: bool,
+    pub enabled: bool,
+    pub installed_at: String,
+    pub tools: Vec<PluginTool>,
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRecord {
+    pub id: String,
+    pub path: String,
+    pub bytes: i64,
+    pub encrypted: bool,
+    pub created_at: String,
 }

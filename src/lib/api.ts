@@ -55,7 +55,7 @@ export async function pickFiles(): Promise<string[]> {
     filters: [
       {
         name: "Documents",
-        extensions: ["txt", "md", "markdown", "pdf", "docx", "csv", "json", "html", "rtf", "log", "yml", "yaml"],
+        extensions: ["txt", "md", "markdown", "pdf", "docx", "csv", "tsv", "json", "html", "rtf", "log", "yml", "yaml", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"],
       },
     ],
   });

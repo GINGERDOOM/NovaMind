@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 1,
+  "id": "word_count",
+  "name": "Word count",
+  "version": "1.0.0",
+  "description": "Counts words, lines and characters in a text file you choose.",
+  "entry": {
+    "command": "python",
+    "args": ["main.py"],
+    "timeoutSecs": 30
+  },
+  "permissions": ["files.read"],
+  "tools": [
+    {
+      "name": "count",
+      "description": "Counts words, lines and characters in a file inside an approved folder.",
+      "args": [
+        {
+          "name": "path",
+          "label": "Text file",
+          "kind": "path",
+          "required": true
+        }
+      ]
+    }
+  ]
+}

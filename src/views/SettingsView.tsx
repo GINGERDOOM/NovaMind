@@ -7,9 +7,11 @@ import { KeyValue, Meter } from "../components/ui";
 import { Modal } from "../components/Modal";
 import type {
   AuditEntry,
+  BackupRecord,
   BackupSummary,
   DataSummary,
   ModelInfo,
+  PluginInfo,
   ScriptEntry,
 } from "../lib/types";
 
@@ -82,16 +84,36 @@ export function SettingsView() {
   const [wipeConfirm, setWipeConfirm] = useState("");
   const [restorePath, setRestorePath] = useState<string | null>(null);
   const [scripts, setScripts] = useState<ScriptEntry[]>([]);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [backups, setBackups] = useState<BackupRecord[]>([]);
+  const [backupPass, setBackupPass] = useState<{ hasPassphrase: boolean; store: string } | null>(null);
+  const [passphraseDraft, setPassphraseDraft] = useState("");
+  const [trustedKeyDraft, setTrustedKeyDraft] = useState("");
+  const [ocrInfo, setOcrInfo] = useState<{ tesseract: boolean; pdftoppm: boolean } | null>(null);
   const [scriptForm, setScriptForm] = useState<{ name: string; interpreter: string; path: string } | null>(null);
 
   const loadTabData = useCallback(async () => {
     try {
       if (tab === "privacy") setAudit(await call<AuditEntry[]>("audit_list", { limit: 40 }));
       if (tab === "storage") {
-        setSummary(await call<DataSummary>("data_summary"));
+        const [data, history, pass] = await Promise.all([
+          call<DataSummary>("data_summary"),
+          call<BackupRecord[]>("backup_history", { limit: 20 }),
+          call<{ hasPassphrase: boolean; store: string }>("backup_passphrase_status"),
+        ]);
+        setSummary(data);
+        setBackups(history);
+        setBackupPass(pass);
       }
       if (tab === "extensions") {
-        setScripts(await call<ScriptEntry[]>("scripts_list"));
+        const [scriptList, pluginList, ocr] = await Promise.all([
+          call<ScriptEntry[]>("scripts_list"),
+          call<PluginInfo[]>("plugins_list"),
+          call<{ tesseract: boolean; pdftoppm: boolean }>("ocr_availability"),
+        ]);
+        setScripts(scriptList);
+        setPlugins(pluginList);
+        setOcrInfo(ocr);
       }
     } catch (error) {
       toast("error", errorMessage(error));
@@ -115,6 +137,85 @@ export function SettingsView() {
   const chatModels = allModels.filter((model) => model.kind === "chat");
   const embedModels = allModels.filter((model) => model.kind === "embedding");
   const bestProvider = providers.find((provider) => provider.reachable && provider.models.length > 0);
+
+  const saveBackupPassphrase = async () => {
+    try {
+      const result = await call<{ hasPassphrase: boolean; store: string }>("backup_set_passphrase", {
+        passphrase: passphraseDraft || null,
+      });
+      setBackupPass(result);
+      setPassphraseDraft("");
+      toast("ok", result.hasPassphrase ? "Backup passphrase stored." : "Backup passphrase removed.");
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const runBackupNow = async () => {
+    setBusy(true);
+    try {
+      const summary = await call<BackupSummary>("backup_run_now");
+      setLastBackup(summary);
+      setBackups(await call<BackupRecord[]>("backup_history", { limit: 20 }));
+      toast("ok", "Encrypted backup created.");
+    } catch (error) {
+      toast("error", errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const installPlugin = async () => {
+    const folder = await pickFolder();
+    if (!folder) return;
+    try {
+      const plugin = await call<PluginInfo>("plugin_install", { path: folder });
+      toast("ok", `Installed ${plugin.name} ${plugin.version}.`);
+      setPlugins(await call<PluginInfo[]>("plugins_list"));
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const togglePlugin = async (plugin: PluginInfo) => {
+    try {
+      await call("plugin_enable", { id: plugin.id, enabled: !plugin.enabled });
+      setPlugins(await call<PluginInfo[]>("plugins_list"));
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const removePlugin = async (plugin: PluginInfo) => {
+    try {
+      await call("plugin_remove", { id: plugin.id });
+      setPlugins(await call<PluginInfo[]>("plugins_list"));
+      toast("ok", `${plugin.name} removed.`);
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const verifyPlugins = async () => {
+    try {
+      setPlugins(await call<PluginInfo[]>("plugin_verify_all"));
+      toast("ok", "Plugin signatures re-checked.");
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const addTrustedKey = async () => {
+    const key = trustedKeyDraft.trim();
+    if (!key) return;
+    await saveSettings({ pluginTrustedKeys: [...settings.pluginTrustedKeys, key] });
+    setTrustedKeyDraft("");
+    toast("ok", "Key added. Verify plugins to re-check signatures.");
+  };
+
+  const removeTrustedKey = async (key: string) => {
+    await saveSettings({ pluginTrustedKeys: settings.pluginTrustedKeys.filter((item) => item !== key) });
+  };
 
   const createBackup = async (encrypted: boolean) => {
     setBusy(true);
@@ -528,6 +629,17 @@ export function SettingsView() {
                 />
               </SettingRow>
 
+              <SettingRow
+                title="Desktop notifications"
+                description="Shows reminders, automation results and scheduled backups as system notifications. The OS will ask once."
+              >
+                <Toggle
+                  checked={settings.notificationsEnabled}
+                  onChange={(value) => void saveSettings({ notificationsEnabled: value })}
+                  label="Desktop notifications"
+                />
+              </SettingRow>
+
               <div className="grid-2">
                 <label className="field">
                   <span className="field-label">Search provider</span>
@@ -764,6 +876,26 @@ export function SettingsView() {
                 label="Reduce motion"
               />
             </SettingRow>
+            <SettingRow
+              title="Read replies aloud"
+              description="Adds a speaker button to assistant messages, using voices installed in the operating system."
+            >
+              <Toggle
+                checked={settings.speakReplies}
+                onChange={(value) => void saveSettings({ speakReplies: value })}
+                label="Read replies aloud"
+              />
+            </SettingRow>
+            <SettingRow
+              title="Keep running in the tray"
+              description="Closing the window hides NovaMind instead of quitting, so scheduled automations and backups keep running. Use the tray menu to quit."
+            >
+              <Toggle
+                checked={settings.keepInTray}
+                onChange={(value) => void saveSettings({ keepInTray: value })}
+                label="Keep running in the tray"
+              />
+            </SettingRow>
             <div className="divider" />
             <div className="field-hint">
               Keyboard: <kbd className="kbd">Alt</kbd> + <kbd className="kbd">1…8</kbd> switches sections, <kbd className="kbd">Ctrl</kbd> +{" "}
@@ -804,6 +936,109 @@ export function SettingsView() {
                 </div>
                 <Meter value={memPercent} max={100} tone={memPercent > 88 ? "danger" : "accent"} />
               </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <span className="card-title"><Icon name="clock" size={16} /> Scheduled backups</span>
+              <Toggle
+                checked={settings.backupAuto}
+                onChange={(value) => void saveSettings({ backupAuto: value })}
+                label="Scheduled backups"
+              />
+            </div>
+            <div className="card-body stack">
+              <div className="grid-2">
+                <label className="field">
+                  <span className="field-label">Every (days)</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={settings.backupEveryDays}
+                    onChange={(event) => void saveSettings({ backupEveryDays: Number(event.target.value) })}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Backups to keep</span>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={52}
+                    value={settings.backupKeep}
+                    onChange={(event) => void saveSettings({ backupKeep: Number(event.target.value) })}
+                  />
+                </label>
+              </div>
+              <div className="field">
+                <span className="field-label">
+                  Backup passphrase
+                  <span className={`chip ${backupPass?.hasPassphrase ? "ok" : "warn"}`}>
+                    {backupPass?.hasPassphrase ? "stored" : "not set"}
+                  </span>
+                </span>
+                <div className="path-input">
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder={backupPass?.hasPassphrase ? "•••••••• (replace)" : "Set a passphrase"}
+                    value={passphraseDraft}
+                    onChange={(event) => setPassphraseDraft(event.target.value)}
+                  />
+                  <button type="button" className="btn sm" onClick={() => void saveBackupPassphrase()} disabled={!passphraseDraft}>
+                    Save
+                  </button>
+                  {backupPass?.hasPassphrase && (
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => {
+                        setPassphraseDraft("");
+                        void call("backup_set_passphrase", { passphrase: null }).then(() =>
+                          setBackupPass({ hasPassphrase: false, store: backupPass.store }),
+                        );
+                      }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <span className="field-hint">
+                  Stored in {backupPass?.store ?? "the OS credential store"}. Scheduled backups are always encrypted.
+                </span>
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn subtle sm"
+                  onClick={() => void runBackupNow()}
+                  disabled={busy || !backupPass?.hasPassphrase}
+                >
+                  <Icon name="download" size={13} /> Back up now
+                </button>
+                <span className="field-hint">Runs while NovaMind is open (or in the tray).</span>
+              </div>
+              {backups.length > 0 && (
+                <div className="audit-list">
+                  {backups.map((backup) => (
+                    <div className="audit-row" key={backup.id}>
+                      <span className={`badge ${backup.encrypted ? "document" : "news"}`}>
+                        {backup.encrypted ? "encrypted" : "plain"}
+                      </span>
+                      <div className="grow">
+                        <div className="audit-title">{formatBytes(backup.bytes)}</div>
+                        <div className="audit-detail">{formatDateTime(backup.createdAt)}</div>
+                      </div>
+                      <button type="button" className="icon-btn" title="Show" onClick={() => void reveal(backup.path)}>
+                        <Icon name="folder" size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
 
@@ -879,6 +1114,161 @@ export function SettingsView() {
 
       {tab === "extensions" && (
         <>
+          <section className="card">
+            <div className="card-head">
+              <span className="card-title"><Icon name="tools" size={16} /> Plugins</span>
+              <div className="card-actions">
+                <button type="button" className="btn sm ghost" onClick={() => void verifyPlugins()}>
+                  <Icon name="refresh" size={13} /> Verify
+                </button>
+                <button type="button" className="btn sm primary" onClick={() => void installPlugin()}>
+                  <Icon name="plus" size={13} /> Install
+                </button>
+              </div>
+            </div>
+            <div className="card-body stack">
+              <SettingRow
+                title="Enable plugins"
+                description="Adds plugin tools to the catalogue. Every plugin run is approval-gated and audited."
+              >
+                <Toggle
+                  checked={settings.pluginsEnabled}
+                  onChange={(value) => void saveSettings({ pluginsEnabled: value })}
+                  label="Enable plugins"
+                />
+              </SettingRow>
+              {plugins.length === 0 ? (
+                <p className="field-hint">
+                  No plugins installed. A plugin is a folder containing <code className="md-code">plugin.json</code> and a
+                  Python, Node or PowerShell entry script. See examples/plugins in the repository.
+                </p>
+              ) : (
+                <div className="stack" style={{ gap: 10 }}>
+                  {plugins.map((plugin) => (
+                    <div className="plugin-card" key={plugin.id}>
+                      <div className="row between">
+                        <div>
+                          <div className="row-title">
+                            {plugin.name} <span className="muted-2">v{plugin.version}</span>
+                          </div>
+                          <div className="row-sub">
+                            {plugin.description || `${plugin.tools.length} tool(s)`}
+                          </div>
+                        </div>
+                        <div className="row">
+                          <span className={`badge ${plugin.verified ? "document" : "news"}`}>
+                            {plugin.verified ? "verified" : "unverified"}
+                          </span>
+                          <Toggle
+                            checked={plugin.enabled}
+                            onChange={() => void togglePlugin(plugin)}
+                            label={`Enable ${plugin.name}`}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn danger"
+                            title="Remove plugin"
+                            onClick={() => void removePlugin(plugin)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="permission-list">
+                        {plugin.permissions.length === 0 ? (
+                          <span className="permission-pill">no permissions declared</span>
+                        ) : (
+                          plugin.permissions.map((permission) => (
+                            <span className="permission-pill" key={permission}>
+                              {permission}
+                            </span>
+                          ))
+                        )}
+                      </div>
+                      <div className="row-meta">
+                        Tools: {plugin.tools.map((tool) => tool.name).join(", ") || "none"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="divider" />
+              <div className="field">
+                <span className="field-label">Trusted signing keys</span>
+                <div className="path-input">
+                  <input
+                    className="input"
+                    placeholder="base64 Ed25519 public key"
+                    value={trustedKeyDraft}
+                    onChange={(event) => setTrustedKeyDraft(event.target.value)}
+                  />
+                  <button type="button" className="btn sm" onClick={() => void addTrustedKey()} disabled={!trustedKeyDraft.trim()}>
+                    Add key
+                  </button>
+                </div>
+                <span className="field-hint">
+                  A plugin&apos;s <code className="md-code">plugin.json.sig</code> must be an Ed25519 signature over the exact
+                  bytes of plugin.json. Unsigned plugins install as unverified.
+                </span>
+              </div>
+              {settings.pluginTrustedKeys.length > 0 && (
+                <div className="permission-list">
+                  {settings.pluginTrustedKeys.map((key) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className="permission-pill"
+                      title="Remove this key"
+                      onClick={() => void removeTrustedKey(key)}
+                    >
+                      {key.slice(0, 14)}… ×
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-head">
+              <span className="card-title"><Icon name="eye" size={16} /> OCR (optional)</span>
+              <Toggle
+                checked={settings.ocrEnabled}
+                onChange={(value) => void saveSettings({ ocrEnabled: value })}
+                label="Enable OCR"
+              />
+            </div>
+            <div className="card-body stack">
+              <p className="field-hint">
+                Scanned PDFs and images need Tesseract; PDFs also need Poppler&apos;s <code className="md-code">pdftoppm</code>.
+                NovaMind never bundles them and never uploads a document.
+              </p>
+              <div className="grid-2">
+                <label className="field">
+                  <span className="field-label">OCR languages</span>
+                  <input
+                    className="input"
+                    value={settings.ocrLanguages}
+                    placeholder="eng+deu"
+                    onChange={(event) => void saveSettings({ ocrLanguages: event.target.value })}
+                  />
+                  <span className="field-hint">Tesseract language codes joined with +.</span>
+                </label>
+                <div className="field">
+                  <span className="field-label">Detected engines</span>
+                  <div className="row wrap">
+                    <span className={`chip ${ocrInfo?.tesseract ? "ok" : "warn"}`}>
+                      Tesseract {ocrInfo?.tesseract ? "found" : "missing"}
+                    </span>
+                    <span className={`chip ${ocrInfo?.pdftoppm ? "ok" : "warn"}`}>
+                      pdftoppm {ocrInfo?.pdftoppm ? "found" : "missing"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section className="card">
             <div className="card-head">
               <span className="card-title"><Icon name="terminal" size={16} /> Scripts</span>

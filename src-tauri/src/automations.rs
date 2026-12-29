@@ -57,6 +57,26 @@ fn validate(input: &AutomationInput) -> AppResult<()> {
         if !step.args.is_object() && !step.args.is_null() {
             return Err(AppError::validation("Step arguments must be an object."));
         }
+        if step.retries > 5 {
+            return Err(AppError::validation("A step can retry at most 5 times."));
+        }
+        if step.retry_delay_secs > 300 {
+            return Err(AppError::validation(
+                "Retry delays are limited to 300 seconds.",
+            ));
+        }
+        if let Some(condition) = &step.when {
+            for value in [condition.contains.as_ref(), condition.equals.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if value.chars().count() > 200 {
+                    return Err(AppError::validation(
+                        "Conditions are limited to 200 characters.",
+                    ));
+                }
+            }
+        }
     }
     if let Trigger::Daily { time } = &input.trigger {
         parse_daily(time)?;
@@ -182,6 +202,7 @@ pub fn create(state: &AppState, input: AutomationInput) -> AppResult<Automation>
         "",
         "allowed",
     )?;
+    drop(conn);
     get(state, &id)
 }
 
@@ -201,6 +222,7 @@ pub fn update(state: &AppState, id: &str, input: AutomationInput) -> AppResult<A
             id
         ],
     )?;
+    drop(conn);
     get(state, id)
 }
 
@@ -336,6 +358,77 @@ pub fn start_run(app: &AppHandle, state: &Arc<AppState>, automation_id: &str) ->
     })
 }
 
+fn last_log_text(state: &AppState, run_id: &str) -> AppResult<String> {
+    let conn = state.conn()?;
+    let raw: String = conn
+        .query_row("SELECT log FROM runs WHERE id = ?1", params![run_id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or_else(|| "[]".into());
+    let log: Vec<RunStep> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(log
+        .last()
+        .map(|step| step.detail.clone())
+        .unwrap_or_default())
+}
+
+/// Run one step, honouring its retry policy. Returns the last outcome; a failed
+/// outcome is turned into an error so the caller stops the run.
+async fn execute_step(
+    state: &Arc<AppState>,
+    app: &AppHandle,
+    run_id: &str,
+    automation_id: &str,
+    step: &Step,
+    index: usize,
+    label: &str,
+) -> AppResult<ToolOutcome> {
+    let attempts = step.retries.clamp(0, 5) + 1;
+    let mut last: Option<AppResult<ToolOutcome>> = None;
+    for attempt in 0..attempts {
+        let result = tools::execute(
+            state,
+            &step.tool,
+            &step.args,
+            tools::Context::Automation,
+            Some(run_id),
+        )
+        .await;
+        let succeeded = matches!(&result, Ok(outcome) if outcome.ok && !outcome.needs_approval);
+        last = Some(result);
+        if succeeded {
+            return last.unwrap();
+        }
+        if state.is_run_cancelled(run_id) {
+            break;
+        }
+        if attempt + 1 < attempts {
+            let delay = step.retry_delay_secs.min(300);
+            let _ = app.emit(
+                "automation:progress",
+                json!({
+                    "runId": run_id,
+                    "automationId": automation_id,
+                    "index": index,
+                    "status": "retrying",
+                    "attempt": attempt + 1,
+                    "label": label
+                }),
+            );
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+        }
+    }
+    match last {
+        Some(Ok(outcome)) if outcome.ok => Ok(outcome),
+        Some(Ok(outcome)) => Err(AppError::provider(outcome.summary)),
+        Some(Err(err)) => Err(err),
+        None => Err(AppError::internal("The step did not run.")),
+    }
+}
+
 /// Execute steps from the run's saved `resume_at` offset.
 pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) -> AppResult<()> {
     let (automation_id, resume_at): (String, i64) = {
@@ -349,7 +442,42 @@ pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) 
     let automation = get(state, &automation_id)?;
 
     let start = resume_at.max(0) as usize;
+    let mut previous = last_log_text(state, run_id).unwrap_or_default();
     for (index, step) in automation.steps.iter().enumerate().skip(start) {
+        if state.is_run_cancelled(run_id) {
+            finish_run(state, run_id, "cancelled", index)?;
+            state.clear_run_cancel(run_id);
+            let _ = app.emit(
+                "automation:done",
+                json!({ "runId": run_id, "status": "cancelled" }),
+            );
+            return Ok(());
+        }
+        if let Some(condition) = &step.when {
+            if !condition.matches(&previous) {
+                append_log(
+                    state,
+                    run_id,
+                    RunStep {
+                        index,
+                        tool: step.tool.clone(),
+                        label: if step.label.is_empty() {
+                            step.tool.clone()
+                        } else {
+                            step.label.clone()
+                        },
+                        status: "skipped".into(),
+                        detail: "Condition not met".into(),
+                        at: db::now(),
+                    },
+                )?;
+                let _ = app.emit(
+                    "automation:progress",
+                    json!({ "runId": run_id, "automationId": automation_id, "index": index, "status": "skipped", "detail": "Condition not met" }),
+                );
+                continue;
+            }
+        }
         let label = if step.label.is_empty() {
             tools::catalog(state)
                 .iter()
@@ -411,14 +539,7 @@ pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) 
             "automation:progress",
             json!({ "runId": run_id, "automationId": automation_id, "index": index, "status": "running", "label": label }),
         );
-        let outcome = tools::execute(
-            state,
-            &step.tool,
-            &step.args,
-            tools::Context::Automation,
-            Some(run_id),
-        )
-        .await;
+        let outcome = execute_step(state, app, run_id, &automation_id, step, index, &label).await;
         match outcome {
             Ok(outcome) if !outcome.needs_approval => {
                 let ok = outcome.ok;
@@ -446,6 +567,7 @@ pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) 
                     );
                     return Ok(());
                 }
+                previous = format!("{}\n{}", outcome.summary, outcome.data);
             }
             Ok(_) => {
                 // Should not happen because approval-required tools are handled above.
@@ -485,6 +607,7 @@ pub async fn continue_run(app: &AppHandle, state: &Arc<AppState>, run_id: &str) 
         }
     }
 
+    state.clear_run_cancel(run_id);
     finish_run(state, run_id, "ok", automation.steps.len())?;
     let next = next_run_for(&automation.trigger, chrono::Local::now());
     {
@@ -642,6 +765,9 @@ pub fn spawn_scheduler(app: AppHandle, state: Arc<AppState>) {
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
             scheduler_tick(&app, &state).await;
+            if let Ok(Some(summary)) = crate::backup::scheduled_tick(&state) {
+                let _ = app.emit("backup:done", json!(summary));
+            }
         }
     });
 }
@@ -662,6 +788,169 @@ pub fn run_startup_automations(app: AppHandle, state: Arc<AppState>) {
 #[tauri::command]
 pub fn automations_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<Automation>> {
     list(&state)
+}
+
+/// Stop a run. Running engines stop after the current step; a run that is
+/// waiting for approval is cancelled immediately and its request denied.
+pub fn cancel_run(app: &AppHandle, state: &Arc<AppState>, id: &str) -> AppResult<()> {
+    state.cancel_run(id);
+    let run: Option<(String, i64)> = {
+        let conn = state.conn()?;
+        conn.query_row(
+            "SELECT status, resume_at FROM runs WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    };
+    if let Some((status, resume_at)) = run {
+        if status == "awaiting_approval" {
+            {
+                let conn = state.conn()?;
+                conn.execute(
+                    "UPDATE approvals SET status = 'denied', decided_at = ?1 WHERE run_id = ?2 AND status = 'pending'",
+                    params![db::now(), id],
+                )?;
+            }
+            finish_run(state, id, "cancelled", resume_at.max(0) as usize)?;
+            state.clear_run_cancel(id);
+            let _ = app.emit(
+                "automation:done",
+                json!({ "runId": id, "status": "cancelled" }),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn automation_cancel(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<()> {
+    let state = state.inner().clone();
+    cancel_run(&app, &state, &id)
+}
+
+#[tauri::command]
+pub fn automation_cancel_active(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    automation_id: String,
+) -> AppResult<bool> {
+    let state = state.inner().clone();
+    let run_id: Option<String> = {
+        let conn = state.conn()?;
+        conn.query_row(
+            "SELECT id FROM runs WHERE automation_id = ?1 AND status IN ('running','awaiting_approval') ORDER BY started_at DESC LIMIT 1",
+            params![automation_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+    if let Some(run_id) = run_id {
+        cancel_run(&app, &state, &run_id)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn automations_export_to(state: State<'_, Arc<AppState>>, path: String) -> AppResult<String> {
+    let bundle = export_bundle(&state)?;
+    let target = std::path::PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err(AppError::validation("Choose where to save the file."));
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            return Err(AppError::validation("That folder does not exist."));
+        }
+    }
+    std::fs::write(&target, serde_json::to_vec_pretty(&bundle)?)?;
+    if let Ok(conn) = state.conn() {
+        let _ = audit::record(
+            &conn,
+            "automation",
+            "Exported automation definitions",
+            &target.to_string_lossy(),
+            "allowed",
+        );
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn automations_import_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> AppResult<Vec<Automation>> {
+    let bytes = std::fs::read(path.trim())?;
+    if bytes.len() > 2_000_000 {
+        return Err(AppError::validation(
+            "That file is too large to be an automation export.",
+        ));
+    }
+    let data: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::validation("That file is not valid JSON."))?;
+    import_bundle(&state, data)
+}
+
+pub fn export_bundle(state: &AppState) -> AppResult<Value> {
+    let automations = list(state)?;
+    let items: Vec<Value> = automations
+        .iter()
+        .map(|automation| {
+            json!({
+                "name": automation.name,
+                "description": automation.description,
+                "trigger": automation.trigger,
+                "steps": automation.steps,
+                "enabled": automation.enabled
+            })
+        })
+        .collect();
+    Ok(json!({
+        "format": "novamind-automations",
+        "version": 1,
+        "exportedAt": db::now(),
+        "automations": items
+    }))
+}
+
+#[tauri::command]
+pub fn automations_export(state: State<'_, Arc<AppState>>) -> AppResult<Value> {
+    export_bundle(&state)
+}
+
+pub fn import_bundle(state: &AppState, data: Value) -> AppResult<Vec<Automation>> {
+    let items = data
+        .get("automations")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .or_else(|| data.as_array().cloned())
+        .ok_or_else(|| AppError::validation("That file does not contain automations."))?;
+    if items.is_empty() {
+        return Err(AppError::validation("That file contains no automations."));
+    }
+    let mut created = Vec::new();
+    for item in items.into_iter().take(200) {
+        let input: AutomationInput = serde_json::from_value(item)
+            .map_err(|e| AppError::validation(format!("Invalid automation: {e}")))?;
+        validate(&input)?;
+        created.push(create(state, input)?);
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn automations_import(
+    state: State<'_, Arc<AppState>>,
+    data: Value,
+) -> AppResult<Vec<Automation>> {
+    import_bundle(&state, data)
 }
 
 #[tauri::command]
@@ -783,10 +1072,67 @@ mod tests {
                 tool: "system.stats".into(),
                 args: json!({}),
                 label: String::new(),
+                ..Default::default()
             }],
             enabled: true,
         };
         assert!(validate(&bad_time).is_err());
+    }
+
+    fn test_state() -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!("novamind-autos-{}", db::new_id("t")));
+        let paths = crate::db::AppPaths::new(dir).unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        Arc::new(AppState::new(paths, conn, crate::settings::Settings::default()).unwrap())
+    }
+
+    #[test]
+    fn create_and_update_do_not_deadlock() {
+        let state = test_state();
+        let input = AutomationInput {
+            name: "Morning".into(),
+            description: String::new(),
+            trigger: Trigger::Daily {
+                time: "08:30".into(),
+            },
+            steps: vec![Step {
+                tool: "system.stats".into(),
+                args: json!({}),
+                label: "Check".into(),
+                ..Default::default()
+            }],
+            enabled: true,
+        };
+        let created = create(&state, input.clone()).expect("create");
+        let mut changed = input;
+        changed.name = "Evening".into();
+        let updated = update(&state, &created.id, changed).expect("update");
+        assert_eq!(updated.name, "Evening");
+        let disabled = set_enabled(&state, &created.id, false).expect("toggle");
+        assert!(!disabled.enabled);
+    }
+
+    #[test]
+    fn export_and_import_roundtrip() {
+        let state = test_state();
+        let input = AutomationInput {
+            name: "Brief".into(),
+            description: "Checks the machine".into(),
+            trigger: Trigger::Interval { minutes: 60 },
+            steps: vec![Step {
+                tool: "system.stats".into(),
+                args: json!({}),
+                label: "Check".into(),
+                ..Default::default()
+            }],
+            enabled: true,
+        };
+        create(&state, input).unwrap();
+        let bundle = export_bundle(&state).unwrap();
+        assert_eq!(bundle["automations"].as_array().unwrap().len(), 1);
+        let imported = import_bundle(&state, bundle).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(list(&state).unwrap().len(), 2);
     }
 
     #[test]
@@ -801,6 +1147,7 @@ mod tests {
                 tool: "system.stats".into(),
                 args: json!({}),
                 label: "Check the machine".into(),
+                ..Default::default()
             }],
             enabled: true,
         };

@@ -18,6 +18,7 @@ pub struct AppState {
     provider_cache: Mutex<Option<(Instant, Vec<ProviderStatus>)>>,
     streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_chats: Mutex<HashSet<String>>,
+    cancelled_runs: Mutex<HashSet<String>>,
     pub started: Instant,
 }
 
@@ -32,6 +33,7 @@ impl AppState {
             provider_cache: Mutex::new(None),
             streams: Mutex::new(HashMap::new()),
             active_chats: Mutex::new(HashSet::new()),
+            cancelled_runs: Mutex::new(HashSet::new()),
             started: Instant::now(),
         })
     }
@@ -119,6 +121,26 @@ impl AppState {
     pub fn end_chat(&self, conversation_id: &str) {
         if let Ok(mut set) = self.active_chats.lock() {
             set.remove(conversation_id);
+        }
+    }
+
+    /// Ask a running automation to stop after the current step.
+    pub fn cancel_run(&self, run_id: &str) {
+        if let Ok(mut set) = self.cancelled_runs.lock() {
+            set.insert(run_id.to_string());
+        }
+    }
+
+    pub fn is_run_cancelled(&self, run_id: &str) -> bool {
+        self.cancelled_runs
+            .lock()
+            .map(|set| set.contains(run_id))
+            .unwrap_or(false)
+    }
+
+    pub fn clear_run_cancel(&self, run_id: &str) {
+        if let Ok(mut set) = self.cancelled_runs.lock() {
+            set.remove(run_id);
         }
     }
 

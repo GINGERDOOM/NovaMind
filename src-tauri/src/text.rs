@@ -143,15 +143,40 @@ const STOPWORDS: &[&str] = &[
     "got",
 ];
 
+/// Stop words for the languages NovaMind is most likely to meet. Keeping the
+/// list small is deliberate: over-filtering hurts recall more than a few extra
+/// common words helping it.
+const MULTILINGUAL_STOPWORDS: &[&str] = &[
+    // Spanish
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "y", "o", "que", "en",
+    "por", "para", "con", "sin", "es", "son", "como", "más", "pero", "sus", "este",
+    // French
+    "le", "les", "des", "du", "et", "ou", "que", "qui", "dans", "pour", "avec", "sans", "est",
+    "sont", "comme", "plus", "mais", "ses", "cette", "aux", "sur", // German
+    "der", "die", "das", "den", "dem", "des", "und", "oder", "dass", "in", "für", "mit", "ohne",
+    "ist", "sind", "wie", "mehr", "aber", "seine", "diese", "auf", "von", "zu",
+    // Italian
+    "il", "lo", "gli", "di", "del", "e", "che", "in", "per", "con", "senza", "è", "sono", "come",
+    "più", "ma", "suoi", "questa", "sul", // Portuguese
+    "os", "as", "um", "uma", "do", "da", "dos", "das", "e", "ou", "que", "em", "para", "com", "sem",
+    "é", "são", "como", "mais", "mas", "seus", "esta", "sobre", // Dutch
+    "de", "het", "een", "en", "of", "dat", "in", "voor", "met", "zonder", "is", "zijn", "als",
+    "meer", "maar", "zijn", "deze", "op", "van", "naar",
+];
+
 pub fn is_stopword(word: &str) -> bool {
-    STOPWORDS.binary_search(&word).is_ok() || STOPWORDS.contains(&word)
+    STOPWORDS.binary_search(&word).is_ok()
+        || STOPWORDS.contains(&word)
+        || MULTILINGUAL_STOPWORDS.contains(&word)
 }
 
 /// Light stemmer. Deliberately conservative: over-stemming hurts exact matches
 /// (e.g. "process" / "processed" still collapse, but "news" stays intact).
 pub fn stem(word: &str) -> String {
     let w = word;
-    if w.len() <= 4 {
+    // The suffix rules below are English. Applying them to other scripts or
+    // languages mangles words, so leave those alone.
+    if w.len() <= 4 || !w.is_ascii() {
         return w.to_string();
     }
     for suffix in [

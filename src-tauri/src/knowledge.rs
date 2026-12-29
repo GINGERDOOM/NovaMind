@@ -1,12 +1,17 @@
-//! The local knowledge base: import, extract, chunk, index, search, summarise and
-//! delete. Files are copied into the app's own library folder so the library
-//! stays intact if the original is moved, and so "delete" really deletes.
+//! The local knowledge base: import, extract, chunk, index, search, summarise,
+//! re-index and delete. Files are copied into the app's own library folder so the
+//! library stays intact if the original is moved, and so "delete" really deletes.
+//!
+//! Imported documents remember where they came from. When the original changes,
+//! the library view marks the document as stale and it can be re-indexed without
+//! losing its identity.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{Document, ImportReport, SearchHit};
+use crate::settings::Settings;
 use crate::state::AppState;
 use crate::text;
-use crate::{audit, db, extract, providers, search};
+use crate::{audit, db, extract, ocr, providers, search};
 use rusqlite::{params, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 
 const CHUNK_CHARS: usize = 1100;
 const CHUNK_OVERLAP: usize = 160;
+const IMAGE_KINDS: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"];
 
 fn sanitize_name(name: &str) -> String {
     let cleaned: String = name
@@ -41,17 +47,40 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn modified_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn is_image(path: &Path) -> bool {
+    IMAGE_KINDS.contains(&extract::kind_of(path).as_str())
+}
+
+const SELECT: &str = "SELECT id, title, COALESCE(path,''), kind, bytes, hash, pages, added_at, chunks, embedding_model, source_path, source_mtime FROM documents";
+
 pub fn list(state: &AppState) -> AppResult<Vec<Document>> {
     let conn = state.conn()?;
-    let mut stmt = conn.prepare(
-        "SELECT id, title, COALESCE(path,''), kind, bytes, hash, pages, added_at, chunks, embedding_model
-         FROM documents ORDER BY added_at DESC",
-    )?;
+    let mut stmt = conn.prepare(&format!("{SELECT} ORDER BY added_at DESC"))?;
     let rows = stmt.query_map([], map_document)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    let source_path: Option<String> = row.get(10)?;
+    let source_mtime: Option<i64> = row.get(11)?;
+    let stale = match (&source_path, source_mtime) {
+        (Some(path), Some(stored)) => {
+            let path = Path::new(path);
+            path.exists() && modified_secs(path) > stored + 1
+        }
+        _ => false,
+    };
     Ok(Document {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -63,7 +92,21 @@ fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
         added_at: row.get(7)?,
         chunks: row.get(8)?,
         embedding_model: row.get(9)?,
+        source_path,
+        source_mtime,
+        stale,
     })
+}
+
+pub fn get(state: &AppState, document_id: &str) -> AppResult<Document> {
+    let conn = state.conn()?;
+    conn.query_row(
+        &format!("{SELECT} WHERE id = ?1"),
+        params![document_id],
+        map_document,
+    )
+    .optional()?
+    .ok_or_else(|| AppError::not_found("That document is not in the library."))
 }
 
 pub async fn import_paths(
@@ -76,6 +119,7 @@ pub async fn import_paths(
         skipped: Vec::new(),
         failed: Vec::new(),
         embedded: 0,
+        ocred: 0,
     };
     let total = paths.len();
 
@@ -84,8 +128,13 @@ pub async fn import_paths(
             "knowledge:progress",
             serde_json::json!({ "done": index, "total": total, "current": raw }),
         );
-        match import_one(state, raw) {
-            Ok(Some(doc)) => report.imported.push(doc),
+        match import_one(state, raw).await {
+            Ok(Some((doc, used_ocr))) => {
+                if used_ocr {
+                    report.ocred += 1;
+                }
+                report.imported.push(doc);
+            }
             Ok(None) => report.skipped.push(raw.clone()),
             Err(err) => report.failed.push(format!("{raw}: {}", err.message)),
         }
@@ -93,7 +142,7 @@ pub async fn import_paths(
 
     // Semantic indexing is best-effort and never blocks a successful import.
     if !report.imported.is_empty() {
-        match embed_pending(state, &report.imported).await {
+        match embed_documents(state, &report.imported).await {
             Ok(count) => report.embedded = count,
             Err(err) => {
                 let detail = err.message.clone();
@@ -117,7 +166,71 @@ pub async fn import_paths(
     Ok(report)
 }
 
-fn import_one(state: &AppState, raw: &str) -> AppResult<Option<Document>> {
+/// Extract text, falling back to OCR for images and image-only PDFs when OCR is
+/// enabled. Returns the extraction and whether OCR was used.
+async fn extract_any(path: &Path, settings: &Settings) -> AppResult<(extract::Extracted, bool)> {
+    let kind = extract::kind_of(path);
+    if IMAGE_KINDS.contains(&kind.as_str()) {
+        if !settings.ocr_enabled {
+            return Err(AppError::validation(
+                "Images need OCR. Enable it in Settings → Extensions, with Tesseract installed.",
+            ));
+        }
+        let text = ocr::ocr_image(path, &settings.ocr_languages).await?;
+        return Ok((
+            extract::Extracted {
+                title: extract::title_of(path),
+                text,
+                pages: 1,
+                kind: "image".into(),
+            },
+            true,
+        ));
+    }
+
+    let first = extract::extract_file(path);
+    match first {
+        Ok(value)
+            if !(kind == "pdf" && value.text.chars().count() < 80 && settings.ocr_enabled) =>
+        {
+            Ok((value, false))
+        }
+        Ok(value) => {
+            // A PDF with almost no text is probably a scan; try OCR and keep
+            // whichever result has more text.
+            match ocr::ocr_pdf(path, &settings.ocr_languages).await {
+                Ok((text, pages)) if text.chars().count() > value.text.chars().count() => Ok((
+                    extract::Extracted {
+                        title: value.title,
+                        text,
+                        pages,
+                        kind: value.kind,
+                    },
+                    true,
+                )),
+                _ => Ok((value, false)),
+            }
+        }
+        Err(err) => {
+            if kind == "pdf" && settings.ocr_enabled {
+                let (text, pages) = ocr::ocr_pdf(path, &settings.ocr_languages).await?;
+                Ok((
+                    extract::Extracted {
+                        title: extract::title_of(path),
+                        text,
+                        pages,
+                        kind: "pdf".into(),
+                    },
+                    true,
+                ))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn import_one(state: &AppState, raw: &str) -> AppResult<Option<(Document, bool)>> {
     let path = PathBuf::from(raw.trim());
     if !path.exists() {
         return Err(AppError::not_found("File not found."));
@@ -127,9 +240,11 @@ fn import_one(state: &AppState, raw: &str) -> AppResult<Option<Document>> {
             "Only files can be imported, not folders.",
         ));
     }
-    if !extract::is_supported(&path) {
+    let kind = extract::kind_of(&path);
+    let supported = extract::is_supported(&path) || IMAGE_KINDS.contains(&kind.as_str());
+    if !supported {
         return Err(AppError::validation(
-            "Unsupported file type. Supported: txt, md, csv, json, html, pdf, docx and similar text formats.",
+            "Unsupported file type. Supported: text, Markdown, CSV, JSON, HTML, PDF, DOCX, RTF and images (with OCR).",
         ));
     }
 
@@ -162,7 +277,8 @@ fn import_one(state: &AppState, raw: &str) -> AppResult<Option<Document>> {
     let stored = state.paths.library.join(&filename);
     std::fs::write(&stored, &bytes)?;
 
-    let mut extracted = match extract::extract_file(&stored) {
+    let settings = state.settings();
+    let (mut extracted, used_ocr) = match extract_any(&stored, &settings).await {
         Ok(value) => value,
         Err(err) => {
             let _ = std::fs::remove_file(&stored);
@@ -171,28 +287,35 @@ fn import_one(state: &AppState, raw: &str) -> AppResult<Option<Document>> {
     };
     // The stored copy is named `<hash>-<original>`; show the original name.
     extracted.title = extract::title_of(&path);
+    if is_image(&path) && extracted.kind != "image" {
+        extracted.kind = "image".into();
+    }
 
     let doc_id = db::new_id("doc");
     let chunks = text::chunk_document(&extracted.text, CHUNK_CHARS, CHUNK_OVERLAP);
     let now = db::now();
+    let source_mtime = modified_secs(&path);
 
     {
         let mut conn = state.conn()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO documents(id, title, path, kind, bytes, hash, pages, added_at, chunks, embedding_model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL)",
-            params![doc_id, extracted.title, stored.to_string_lossy(), extracted.kind, bytes.len() as i64, hash, extracted.pages, now],
+            "INSERT INTO documents(id, title, path, kind, bytes, hash, pages, added_at, chunks, embedding_model, source_path, source_mtime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?10)",
+            params![
+                doc_id,
+                extracted.title,
+                stored.to_string_lossy(),
+                extracted.kind,
+                bytes.len() as i64,
+                hash,
+                extracted.pages,
+                now,
+                path.to_string_lossy(),
+                source_mtime
+            ],
         )?;
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let chunk_id = format!("{doc_id}_{idx}");
-            let tokens = text::approx_tokens(&chunk.text);
-            tx.execute(
-                "INSERT INTO chunks(id, document_id, idx, page, text, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![chunk_id, doc_id, idx as i64, chunk.page, chunk.text, tokens],
-            )?;
-            search::index_text(&tx, &chunk_id, &chunk.text)?;
-        }
+        insert_chunks(&tx, &doc_id, &chunks)?;
         tx.execute(
             "UPDATE documents SET chunks = ?1 WHERE id = ?2",
             params![chunks.len() as i64, doc_id],
@@ -201,64 +324,204 @@ fn import_one(state: &AppState, raw: &str) -> AppResult<Option<Document>> {
         audit::record(
             &conn,
             "knowledge",
-            &format!("Imported “{}” ({} chunks)", extracted.title, chunks.len()),
+            &format!(
+                "Imported “{}” ({} chunks{})",
+                extracted.title,
+                chunks.len(),
+                if used_ocr { ", OCR" } else { "" }
+            ),
             &stored.to_string_lossy(),
             "allowed",
         )?;
     }
 
-    Ok(Some(Document {
-        id: doc_id,
-        title: extracted.title,
-        path: stored.to_string_lossy().to_string(),
-        kind: extracted.kind,
-        bytes: bytes.len() as i64,
-        hash,
-        pages: extracted.pages,
-        added_at: now,
-        chunks: chunks.len() as i64,
-        embedding_model: None,
-    }))
+    Ok(Some((
+        Document {
+            id: doc_id,
+            title: extracted.title,
+            path: stored.to_string_lossy().to_string(),
+            kind: extracted.kind,
+            bytes: bytes.len() as i64,
+            hash,
+            pages: extracted.pages,
+            added_at: now,
+            chunks: chunks.len() as i64,
+            embedding_model: None,
+            source_path: Some(path.to_string_lossy().to_string()),
+            source_mtime: Some(source_mtime),
+            stale: false,
+        },
+        used_ocr,
+    )))
 }
 
-async fn embed_pending(state: &Arc<AppState>, documents: &[Document]) -> AppResult<usize> {
+fn insert_chunks(
+    conn: &rusqlite::Connection,
+    doc_id: &str,
+    chunks: &[text::TextChunk],
+) -> AppResult<()> {
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let chunk_id = format!("{doc_id}_{idx}");
+        let tokens = text::approx_tokens(&chunk.text);
+        conn.execute(
+            "INSERT INTO chunks(id, document_id, idx, page, text, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![chunk_id, doc_id, idx as i64, chunk.page, chunk.text, tokens],
+        )?;
+        search::index_text(conn, &chunk_id, &chunk.text)?;
+    }
+    Ok(())
+}
+
+async fn embed_documents(state: &Arc<AppState>, documents: &[Document]) -> AppResult<usize> {
+    let mut total = 0usize;
+    for doc in documents {
+        total += embed_document(state, &doc.id).await?;
+    }
+    Ok(total)
+}
+
+/// Embed (or re-embed) every chunk of one document. Returns the number of chunks.
+pub async fn embed_document(state: &Arc<AppState>, document_id: &str) -> AppResult<usize> {
     let settings = state.settings();
     if settings.embed_model.trim().is_empty() {
         return Ok(0);
     }
+    let chunks: Vec<(String, String)> = {
+        let conn = state.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT id, text FROM chunks WHERE document_id = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map(params![document_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
     let mut total = 0usize;
-    for doc in documents {
-        let chunks: Vec<(String, String)> = {
-            let conn = state.conn()?;
-            let mut stmt =
-                conn.prepare("SELECT id, text FROM chunks WHERE document_id = ?1 ORDER BY idx")?;
-            let rows = stmt.query_map(params![doc.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+    for batch in chunks.chunks(16) {
+        let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
+        let Some(vectors) = providers::embed(state, &texts).await? else {
+            return Ok(total);
         };
-        for batch in chunks.chunks(16) {
-            let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
-            let Some(vectors) = providers::embed(state, &texts).await? else {
-                return Ok(total);
-            };
-            if vectors.len() != batch.len() {
-                return Ok(total);
-            }
-            let conn = state.conn()?;
-            for ((chunk_id, _), vector) in batch.iter().zip(vectors.iter()) {
-                conn.execute(
-                    "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
-                    params![search::embedding_to_blob(vector), chunk_id],
-                )?;
-            }
-            total += batch.len();
+        if vectors.len() != batch.len() {
+            return Ok(total);
         }
         let conn = state.conn()?;
-        conn.execute(
-            "UPDATE documents SET embedding_model = ?1 WHERE id = ?2",
-            params![settings.embed_model, doc.id],
+        for ((chunk_id, _), vector) in batch.iter().zip(vectors.iter()) {
+            conn.execute(
+                "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
+                params![search::embedding_to_blob(vector), chunk_id],
+            )?;
+        }
+        total += batch.len();
+    }
+    let conn = state.conn()?;
+    conn.execute(
+        "UPDATE documents SET embedding_model = ?1 WHERE id = ?2",
+        params![settings.embed_model, document_id],
+    )?;
+    Ok(total)
+}
+
+/// Re-import a document whose original file has changed. Chunks, index entries
+/// and embeddings are replaced; the document keeps its id and place in the UI.
+pub async fn reindex_document(state: &Arc<AppState>, document_id: &str) -> AppResult<Document> {
+    let existing = get(state, document_id)?;
+    let Some(source) = existing.source_path.clone().map(PathBuf::from) else {
+        return Err(AppError::validation(
+            "This document has no remembered original file. Delete it and import it again.",
+        ));
+    };
+    if !source.is_file() {
+        return Err(AppError::not_found(
+            "The original file is missing. Delete the document and import it again.",
+        ));
+    }
+    let bytes = std::fs::read(&source)?;
+    let hash = hash_bytes(&bytes);
+    let stored_old = PathBuf::from(&existing.path);
+
+    if hash == existing.hash {
+        // Nothing changed on disk; refresh the embedding index instead.
+        embed_document(state, document_id).await?;
+        return get(state, document_id);
+    }
+
+    let filename = format!(
+        "{}-{}",
+        &hash[..12],
+        sanitize_name(
+            source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("document.txt")
+        )
+    );
+    let stored = state.paths.library.join(&filename);
+    std::fs::write(&stored, &bytes)?;
+
+    let settings = state.settings();
+    let (mut extracted, used_ocr) = match extract_any(&stored, &settings).await {
+        Ok(value) => value,
+        Err(err) => {
+            let _ = std::fs::remove_file(&stored);
+            return Err(err);
+        }
+    };
+    extracted.title = extract::title_of(&source);
+    if is_image(&source) {
+        extracted.kind = "image".into();
+    }
+    let chunks = text::chunk_document(&extracted.text, CHUNK_CHARS, CHUNK_OVERLAP);
+    let source_mtime = modified_secs(&source);
+
+    {
+        let conn = state.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM chunks WHERE document_id = ?1",
+            params![document_id],
         )?;
+        tx.execute(
+            "UPDATE documents SET title = ?1, path = ?2, kind = ?3, bytes = ?4, hash = ?5, pages = ?6,
+                chunks = ?7, embedding_model = NULL, source_mtime = ?8 WHERE id = ?9",
+            params![
+                extracted.title,
+                stored.to_string_lossy(),
+                extracted.kind,
+                bytes.len() as i64,
+                hash,
+                extracted.pages,
+                chunks.len() as i64,
+                source_mtime,
+                document_id
+            ],
+        )?;
+        insert_chunks(&tx, document_id, &chunks)?;
+        tx.commit()?;
+        audit::record(
+            &conn,
+            "knowledge",
+            &format!(
+                "Re-indexed “{}” ({} chunks{})",
+                extracted.title,
+                chunks.len(),
+                if used_ocr { ", OCR" } else { "" }
+            ),
+            &source.to_string_lossy(),
+            "allowed",
+        )?;
+    }
+    if stored_old != stored && stored_old.starts_with(&state.paths.library) {
+        let _ = std::fs::remove_file(stored_old);
+    }
+    embed_document(state, document_id).await?;
+    get(state, document_id)
+}
+
+pub async fn refresh_all_embeddings(state: &Arc<AppState>) -> AppResult<usize> {
+    let documents = list(state)?;
+    let mut total = 0usize;
+    for doc in documents {
+        total += embed_document(state, &doc.id).await.unwrap_or(0);
     }
     Ok(total)
 }
@@ -554,6 +817,24 @@ pub async fn knowledge_search(
 #[tauri::command]
 pub fn knowledge_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
     delete(&state, &id)
+}
+
+#[tauri::command]
+pub async fn knowledge_reindex(state: State<'_, Arc<AppState>>, id: String) -> AppResult<Document> {
+    reindex_document(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn knowledge_refresh_embeddings(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<usize> {
+    embed_document(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn knowledge_refresh_all(state: State<'_, Arc<AppState>>) -> AppResult<usize> {
+    refresh_all_embeddings(&state).await
 }
 
 #[tauri::command]

@@ -8,6 +8,7 @@
 //! `"NMB1" | salt(16) | nonce(12) | ciphertext`
 
 use crate::error::{AppError, AppResult};
+use crate::models::BackupRecord;
 use crate::state::AppState;
 use crate::{audit, db};
 use argon2::Argon2;
@@ -15,7 +16,7 @@ use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -243,6 +244,17 @@ pub fn export(
     };
     std::fs::write(&path, &bytes)?;
     let size = std::fs::metadata(&path)?.len();
+    let created_at = db::now();
+    conn.execute(
+        "INSERT INTO backups(id, path, bytes, encrypted, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            db::new_id("bak"),
+            path.to_string_lossy(),
+            size as i64,
+            encrypted as i64,
+            created_at
+        ],
+    )?;
 
     audit::record(
         &conn,
@@ -279,8 +291,101 @@ pub fn export(
             .map(|a| a.len())
             .unwrap_or(0),
         encrypted,
-        created_at: db::now(),
+        created_at,
     })
+}
+
+pub fn history(state: &AppState, limit: i64) -> AppResult<Vec<BackupRecord>> {
+    let conn = state.conn()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, path, bytes, encrypted, created_at FROM backups ORDER BY created_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![limit.clamp(1, 200)], |row| {
+        Ok(BackupRecord {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            bytes: row.get(2)?,
+            encrypted: row.get::<_, i64>(3)? != 0,
+            created_at: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Delete the oldest backups beyond `keep`, including their files. Only files
+/// inside NovaMind's own exports folder are ever removed.
+pub fn prune(state: &AppState, keep: i64) -> AppResult<usize> {
+    let keep = keep.clamp(1, 100) as usize;
+    let records = history(state, 1000)?;
+    let mut removed = 0usize;
+    let conn = state.conn()?;
+    for record in records.into_iter().skip(keep) {
+        let path = std::path::PathBuf::from(&record.path);
+        if path.starts_with(&state.paths.exports) {
+            let _ = std::fs::remove_file(&path);
+        }
+        conn.execute(
+            "DELETE FROM backups WHERE id = ?1",
+            rusqlite::params![record.id],
+        )?;
+        removed += 1;
+    }
+    if removed > 0 {
+        audit::record(
+            &conn,
+            "backup",
+            &format!("Pruned {removed} old backup(s)"),
+            &format!("keeping {keep}"),
+            "allowed",
+        )?;
+    }
+    Ok(removed)
+}
+
+/// Called by the scheduler: creates a backup when one is due. Returns the new
+/// backup when it ran.
+pub fn scheduled_tick(state: &AppState) -> AppResult<Option<BackupSummary>> {
+    let settings = state.settings();
+    if !settings.backup_auto {
+        return Ok(None);
+    }
+    let last: Option<String> = {
+        let conn = state.conn()?;
+        conn.query_row(
+            "SELECT created_at FROM backups ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+    let due = match last {
+        Some(ref stamp) => match chrono::DateTime::parse_from_rfc3339(stamp) {
+            Ok(when) => {
+                chrono::Utc::now() - when.to_utc()
+                    >= chrono::Duration::days(settings.backup_every_days)
+            }
+            Err(_) => true,
+        },
+        None => true,
+    };
+    if !due {
+        return Ok(None);
+    }
+    let Some(passphrase) = crate::secrets::get_backup_passphrase() else {
+        if let Ok(conn) = state.conn() {
+            let _ = audit::record(
+                &conn,
+                "backup",
+                "Scheduled backup skipped",
+                "No backup passphrase is stored in the OS credential store. Set one in Settings → Storage.",
+                "error",
+            );
+        }
+        return Ok(None);
+    };
+    let summary = export(state, Some(&passphrase), true)?;
+    prune(state, settings.backup_keep)?;
+    Ok(Some(summary))
 }
 
 pub fn export_to(
@@ -301,6 +406,12 @@ pub fn export_to(
         }
         std::fs::copy(&source, path)?;
         let _ = std::fs::remove_file(&source);
+        if let Ok(conn) = state.conn() {
+            let _ = conn.execute(
+                "UPDATE backups SET path = ?1 WHERE path = ?2",
+                rusqlite::params![path.to_string_lossy(), source.to_string_lossy()],
+            );
+        }
     }
     Ok(BackupSummary {
         path: path.to_string_lossy().to_string(),
@@ -513,6 +624,64 @@ pub fn backup_restore(
 }
 
 #[tauri::command]
+pub fn backup_history(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<i64>,
+) -> AppResult<Vec<BackupRecord>> {
+    history(&state, limit.unwrap_or(50))
+}
+
+#[tauri::command]
+pub fn backup_passphrase_status(state: State<'_, Arc<AppState>>) -> AppResult<serde_json::Value> {
+    let _ = &state;
+    Ok(json!({
+        "hasPassphrase": crate::secrets::get_backup_passphrase().is_some(),
+        "store": crate::secrets::store_label()
+    }))
+}
+
+#[tauri::command]
+pub fn backup_set_passphrase(
+    state: State<'_, Arc<AppState>>,
+    passphrase: Option<String>,
+) -> AppResult<serde_json::Value> {
+    match passphrase.as_deref().map(|p| p.trim()) {
+        Some(value) if !value.is_empty() => crate::secrets::set_backup_passphrase(value)?,
+        _ => crate::secrets::clear_backup_passphrase()?,
+    }
+    if let Ok(conn) = state.conn() {
+        let _ = audit::record(
+            &conn,
+            "backup",
+            "Backup passphrase updated",
+            "Stored in the OS credential store.",
+            "allowed",
+        );
+    }
+    Ok(json!({
+        "hasPassphrase": crate::secrets::get_backup_passphrase().is_some(),
+        "store": crate::secrets::store_label()
+    }))
+}
+
+#[tauri::command]
+pub fn backup_run_now(state: State<'_, Arc<AppState>>) -> AppResult<BackupSummary> {
+    let Some(passphrase) = crate::secrets::get_backup_passphrase() else {
+        return Err(AppError::validation(
+            "Set a backup passphrase first. Scheduled backups are always encrypted.",
+        ));
+    };
+    let summary = export(&state, Some(&passphrase), true)?;
+    prune(&state, state.settings().backup_keep)?;
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn backup_prune_now(state: State<'_, Arc<AppState>>) -> AppResult<usize> {
+    prune(&state, state.settings().backup_keep)
+}
+
+#[tauri::command]
 pub fn data_summary(state: State<'_, Arc<AppState>>) -> AppResult<DataSummary> {
     summary(&state)
 }
@@ -544,6 +713,24 @@ mod tests {
         let last = encrypted.len() - 1;
         encrypted[last] ^= 0x01;
         assert!(decrypt(&encrypted, "secret-pass").is_err());
+    }
+
+    #[test]
+    fn history_and_pruning_keep_the_newest_backups() {
+        let dir = std::env::temp_dir().join(format!("novamind-bak-{}", db::new_id("t")));
+        let paths = crate::db::AppPaths::new(dir).unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        let state = AppState::new(paths, conn, crate::settings::Settings::default()).unwrap();
+        let first = export(&state, Some("passphrase"), true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = export(&state, Some("passphrase"), true).unwrap();
+        assert_eq!(history(&state, 10).unwrap().len(), 2);
+        let removed = prune(&state, 1).unwrap();
+        assert_eq!(removed, 1);
+        let left = history(&state, 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, second.path);
+        assert!(!std::path::Path::new(&first.path).exists());
     }
 
     #[test]

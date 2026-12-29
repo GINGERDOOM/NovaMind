@@ -37,11 +37,16 @@ impl Risk {
 }
 
 pub fn risk_of(tool: &str) -> Option<Risk> {
+    if tool.starts_with("plugin.") {
+        return Some(Risk::Approval);
+    }
     Some(match tool {
         "fs.list" | "fs.read" | "fs.search" | "system.stats" | "knowledge.search" => Risk::Safe,
         "doc.summarise" => Risk::Safe,
         "reminder.create" => Risk::Safe,
-        "fs.write" | "fs.move" | "fs.trash" | "archive.zip" | "script.run" => Risk::Approval,
+        "fs.write" | "fs.move" | "fs.trash" | "archive.zip" | "script.run" | "doc.ocr" => {
+            Risk::Approval
+        }
         "web.fetch" => Risk::Network,
         _ => return None,
     })
@@ -61,7 +66,7 @@ pub fn catalog(state: &AppState) -> Vec<ToolInfo> {
     let settings = state.settings();
     let has_roots = !settings.root_paths().is_empty();
     let scripts = count_scripts(state).unwrap_or(0);
-    vec![
+    let mut tools = vec![
         ToolInfo {
             name: "fs.list".into(),
             title: "List a folder".into(),
@@ -191,7 +196,22 @@ pub fn catalog(state: &AppState) -> Vec<ToolInfo> {
             available: true,
             unavailable_reason: None,
         },
-    ]
+        ToolInfo {
+            name: "doc.ocr".into(),
+            title: "Read a scanned document (OCR)".into(),
+            description: "Runs the local OCR engine (Tesseract, plus Poppler for PDFs) when OCR is enabled in Settings.".into(),
+            risk: "approval".into(),
+            args: vec![arg("path", "Scanned file", "path", true, None)],
+            available: settings.ocr_enabled,
+            unavailable_reason: if settings.ocr_enabled {
+                None
+            } else {
+                Some("Enable OCR in Settings → Extensions first.".into())
+            },
+        },
+    ];
+    tools.extend(crate::plugins::catalog(state));
+    tools
 }
 
 fn count_scripts(state: &AppState) -> AppResult<i64> {
@@ -411,6 +431,29 @@ pub fn prepare(state: &AppState, tool: &str, args: &Value) -> AppResult<Prepared
             let title = string_arg("title")
                 .ok_or_else(|| AppError::validation("A reminder title is required."))?;
             ("Create reminder", format!("Add “{title}” to your tasks."))
+        }
+        "doc.ocr" => {
+            if !state.settings().ocr_enabled {
+                return Err(AppError::permission(
+                    "OCR is disabled. Turn it on in Settings → Extensions.",
+                ));
+            }
+            let path =
+                string_arg("path").ok_or_else(|| AppError::validation("Choose a scanned file."))?;
+            let resolved = security::resolve_within(&roots, &path, true)?;
+            (
+                "OCR a document",
+                format!(
+                    "Run the local OCR engine on {}. The extracted text is returned to NovaMind; nothing is uploaded.",
+                    resolved.display()
+                ),
+            )
+        }
+        other if other.starts_with("plugin.") => {
+            let (plugin_id, tool_name) = crate::plugins::split_tool_name(other)
+                .ok_or_else(|| AppError::validation("Invalid plugin tool name."))?;
+            let (_title, detail) = crate::plugins::describe(state, plugin_id, tool_name, args)?;
+            ("Run plugin tool", detail)
         }
         other => {
             return Err(AppError::validation(format!(
@@ -870,6 +913,52 @@ async fn run_prepared(state: &Arc<AppState>, prepared: &Prepared) -> AppResult<T
                 needs_approval: false,
             })
         }
+        "doc.ocr" => {
+            let path = s("path").ok_or_else(|| AppError::validation("Choose a scanned file."))?;
+            let resolved = security::resolve_within(&roots, &path, true)?;
+            let settings = state.settings();
+            let extension = resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (text, pages) = if extension == "pdf" {
+                crate::ocr::ocr_pdf(&resolved, &settings.ocr_languages).await?
+            } else if matches!(
+                extension.as_str(),
+                "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "webp"
+            ) {
+                (
+                    crate::ocr::ocr_image(&resolved, &settings.ocr_languages).await?,
+                    1i64,
+                )
+            } else {
+                return Err(AppError::validation(
+                    "OCR supports PDFs and images (PNG, JPEG, TIFF, BMP, WebP).",
+                ));
+            };
+            let characters = text.chars().count();
+            if let Ok(conn) = state.conn() {
+                let _ = audit::record(
+                    &conn,
+                    "tool",
+                    "Ran OCR on a document",
+                    &resolved.to_string_lossy(),
+                    "allowed",
+                );
+            }
+            Ok(ToolOutcome {
+                ok: true,
+                summary: format!("OCR read {characters} characters from {} page(s).", pages),
+                data: json!({
+                    "path": resolved.to_string_lossy(),
+                    "pages": pages,
+                    "text": text.chars().take(12_000).collect::<String>(),
+                }),
+                approval_id: None,
+                needs_approval: false,
+            })
+        }
         "system.stats" => {
             let stats = system::stats(state)?;
             let memory_pct = if stats.mem_total_bytes > 0 {
@@ -908,6 +997,11 @@ async fn run_prepared(state: &Arc<AppState>, prepared: &Prepared) -> AppResult<T
                 approval_id: None,
                 needs_approval: false,
             })
+        }
+        other if other.starts_with("plugin.") => {
+            let (plugin_id, tool_name) = crate::plugins::split_tool_name(other)
+                .ok_or_else(|| AppError::validation("Invalid plugin tool name."))?;
+            crate::plugins::run_tool(state, plugin_id, tool_name, args).await
         }
         other => Err(AppError::validation(format!(
             "Tool “{other}” has no handler."
@@ -1043,7 +1137,7 @@ pub struct ScriptOutput {
     pub seconds: f64,
 }
 
-fn find_interpreter(name: &str) -> AppResult<PathBuf> {
+pub(crate) fn find_interpreter(name: &str) -> AppResult<PathBuf> {
     let candidates: &[&str] = match name {
         "python" => &["python.exe", "python3.exe", "python", "python3"],
         "node" => &["node.exe", "node"],

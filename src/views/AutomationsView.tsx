@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { call, errorMessage } from "../lib/api";
+import { call, errorMessage, pickFiles, pickSavePath } from "../lib/api";
 import { formatDateTime, relativeTime, triggerLabel } from "../lib/format";
 import { useApp } from "../state/AppProvider";
 import { Icon } from "../components/Icon";
@@ -37,7 +37,12 @@ function draftFrom(automation: Automation): Draft {
     triggerKind: trigger.kind,
     intervalMinutes: trigger.kind === "interval" ? trigger.minutes : 60,
     dailyTime: trigger.kind === "daily" ? trigger.time : "08:30",
-    steps: automation.steps,
+    steps: automation.steps.map((step) => ({
+      ...step,
+      retries: step.retries ?? 0,
+      retryDelaySecs: step.retryDelaySecs ?? 0,
+      when: step.when ?? null,
+    })),
     enabled: automation.enabled,
   };
 }
@@ -69,6 +74,27 @@ function StepEditor({
   index: number;
 }) {
   const tool = tools.find((entry) => entry.name === step.tool);
+  const conditionKind = !step.when
+    ? "none"
+    : step.when.contains
+      ? "contains"
+      : step.when.equals
+        ? "equals"
+        : step.when.notEmpty
+          ? "notEmpty"
+          : "none";
+  const conditionValue = step.when?.contains ?? step.when?.equals ?? "";
+  const setCondition = (kind: string, value: string) => {
+    const when =
+      kind === "none"
+        ? null
+        : kind === "contains"
+          ? { contains: value }
+          : kind === "equals"
+            ? { equals: value }
+            : { notEmpty: true };
+    onChange({ ...step, when });
+  };
   return (
     <div className="step-editor">
       <div className="row between">
@@ -92,6 +118,8 @@ function StepEditor({
                 tool: event.target.value,
                 label: next?.title ?? "",
                 args: {},
+                retries: step.retries ?? 0,
+                retryDelaySecs: step.retryDelaySecs ?? 0,
               });
             }}
           >
@@ -109,6 +137,54 @@ function StepEditor({
             value={step.label}
             placeholder={tool?.title ?? "What this step does"}
             onChange={(event) => onChange({ ...step, label: event.target.value })}
+          />
+        </label>
+      </div>
+      <div className="step-options">
+        <label className="field">
+          <span className="field-label">Run only if previous step</span>
+          <select
+            className="select sm"
+            value={conditionKind}
+            onChange={(event) => setCondition(event.target.value, conditionValue)}
+          >
+            <option value="none">Always runs</option>
+            <option value="contains">contains</option>
+            <option value="equals">equals</option>
+            <option value="notEmpty">produced any text</option>
+          </select>
+        </label>
+        {(conditionKind === "contains" || conditionKind === "equals") && (
+          <label className="field">
+            <span className="field-label">Value</span>
+            <input
+              className="input sm"
+              value={conditionValue}
+              onChange={(event) => setCondition(conditionKind, event.target.value)}
+              placeholder="text to match"
+            />
+          </label>
+        )}
+        <label className="field">
+          <span className="field-label">Retries</span>
+          <input
+            className="input sm"
+            type="number"
+            min={0}
+            max={5}
+            value={step.retries}
+            onChange={(event) => onChange({ ...step, retries: Number(event.target.value) })}
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Retry delay (s)</span>
+          <input
+            className="input sm"
+            type="number"
+            min={0}
+            max={300}
+            value={step.retryDelaySecs}
+            onChange={(event) => onChange({ ...step, retryDelaySecs: Number(event.target.value) })}
           />
         </label>
       </div>
@@ -235,6 +311,42 @@ export function AutomationsView() {
     }
   };
 
+  const exportAutomations = async () => {
+    const path = await pickSavePath("novamind-automations.json", [
+      { name: "JSON", extensions: ["json"] },
+    ]);
+    if (!path) return;
+    try {
+      await call("automations_export_to", { path });
+      toast("ok", "Automations exported.");
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const importAutomations = async () => {
+    const files = await pickFiles();
+    if (!files[0]) return;
+    try {
+      const created = await call<Automation[]>("automations_import_file", { path: files[0] });
+      toast("ok", `Imported ${created.length} automation(s).`);
+      await load();
+      await refreshCounts();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
+  const cancelActive = async (automation: Automation) => {
+    try {
+      const cancelled = await call<boolean>("automation_cancel_active", { automationId: automation.id });
+      toast(cancelled ? "info" : "error", cancelled ? "Cancellation requested." : "Nothing is running.");
+      await load();
+    } catch (error) {
+      toast("error", errorMessage(error));
+    }
+  };
+
   const showHistory = async (automation: Automation) => {
     try {
       const runs = await call<Run[]>("runs_list", { automationId: automation.id, limit: 20 });
@@ -250,13 +362,13 @@ export function AutomationsView() {
         name: "Daily system brief",
         description: "Checks CPU, memory and disk every morning at 08:30.",
         trigger: { kind: "daily", time: "08:30" } as Trigger,
-        steps: [{ tool: "system.stats", args: {}, label: "Check system health" }],
+        steps: [{ tool: "system.stats", args: {}, label: "Check system health", retries: 0, retryDelaySecs: 0 }],
       },
       {
         name: "Hourly knowledge reindex check",
         description: "Adds a reminder to review the library if you have not in a while.",
         trigger: { kind: "interval", minutes: 240 } as Trigger,
-        steps: [{ tool: "knowledge.search", args: { query: "summary", limit: 3 }, label: "Look for recent summaries" }],
+        steps: [{ tool: "knowledge.search", args: { query: "summary", limit: 3 }, label: "Look for recent summaries", retries: 0, retryDelaySecs: 0 }],
       },
     ],
     [],
@@ -286,6 +398,12 @@ export function AutomationsView() {
             </p>
           </div>
           <div className="row">
+            <button type="button" className="btn ghost sm" onClick={() => void exportAutomations()}>
+              <Icon name="download" size={13} /> Export
+            </button>
+            <button type="button" className="btn ghost sm" onClick={() => void importAutomations()}>
+              <Icon name="upload" size={13} /> Import
+            </button>
             <label className="inline-field">
               <span>Concurrent runs</span>
               <select
@@ -367,7 +485,10 @@ export function AutomationsView() {
                 {automation.awaitingApproval && (
                   <div className="callout warn">
                     <Icon name="lock" size={15} />
-                    <span>Paused — waiting for your approval to continue.</span>
+                    <span className="grow">Paused — waiting for your approval to continue.</span>
+                    <button type="button" className="btn sm ghost" onClick={() => void cancelActive(automation)}>
+                      Cancel run
+                    </button>
                   </div>
                 )}
                 <div className="row-meta" style={{ justifyContent: "space-between" }}>
@@ -490,7 +611,10 @@ export function AutomationsView() {
                 onClick={() =>
                   setDraft({
                     ...draft,
-                    steps: [...draft.steps, { tool: tools[0]?.name ?? "system.stats", args: {}, label: "" }],
+                    steps: [
+                      ...draft.steps,
+                      { tool: tools[0]?.name ?? "system.stats", args: {}, label: "", retries: 0, retryDelaySecs: 0 },
+                    ],
                   })
                 }
               >

@@ -11,6 +11,9 @@ pub mod extract;
 pub mod knowledge;
 pub mod models;
 pub mod notes;
+pub mod ocr;
+pub mod plugins;
+pub mod projects;
 pub mod providers;
 pub mod research;
 pub mod search;
@@ -30,6 +33,8 @@ use crate::settings::Settings;
 use crate::state::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
@@ -210,6 +215,54 @@ fn window_close(window: WebviewWindow) -> AppResult<()> {
 }
 
 #[tauri::command]
+fn ocr_availability() -> serde_json::Value {
+    let (tesseract, poppler) = ocr::availability();
+    serde_json::json!({
+        "tesseract": tesseract,
+        "pdftoppm": poppler
+    })
+}
+
+fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show NovaMind", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit NovaMind", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("NovaMind")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+#[tauri::command]
 fn app_info(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<serde_json::Value> {
     Ok(serde_json::json!({
         "version": app.package_info().version.to_string(),
@@ -251,7 +304,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            setup_tray(app)?;
             let data_dir = app.path().app_data_dir()?;
             let paths = db::AppPaths::new(data_dir)?;
             let conn = db::open(&paths.db)?;
@@ -268,7 +323,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let keep_running = window.state::<Arc<AppState>>().settings().keep_in_tray;
+                if keep_running {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 automations::cancel_all(&window.app_handle().clone());
             }
         })
@@ -338,8 +399,33 @@ pub fn run() {
             backup::backup_create,
             backup::backup_create_to,
             backup::backup_restore,
+            backup::backup_history,
+            backup::backup_passphrase_status,
+            backup::backup_set_passphrase,
+            backup::backup_run_now,
+            backup::backup_prune_now,
             backup::data_summary,
             backup::data_wipe,
+            knowledge::knowledge_reindex,
+            knowledge::knowledge_refresh_embeddings,
+            knowledge::knowledge_refresh_all,
+            projects::projects_list,
+            projects::project_create,
+            projects::project_rename,
+            projects::project_delete,
+            projects::conversation_set_project,
+            plugins::plugins_list,
+            plugins::plugin_install,
+            plugins::plugin_enable,
+            plugins::plugin_remove,
+            plugins::plugin_verify_all,
+            automations::automation_cancel,
+            automations::automation_cancel_active,
+            automations::automations_export,
+            automations::automations_export_to,
+            automations::automations_import,
+            automations::automations_import_file,
+            ocr_availability,
         ])
         .run(tauri::generate_context!())
         .expect("NovaMind failed to start");
