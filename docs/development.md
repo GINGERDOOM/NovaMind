@@ -65,7 +65,9 @@ a `v*` tag: Windows installers and Linux packages are attached to a GitHub Relea
 automatically. macOS is built by the dispatch-only
 [`macos-build.yml`](../.github/workflows/macos-build.yml) workflow (or locally with the
 command above) because this account currently has no GitHub-hosted macOS runners — its macOS
-jobs are cancelled while queued.
+jobs are cancelled while queued. When a runner is available, dispatch that workflow with the
+`release_tag` input (for example `v1.0.0`) and it will build the universal `.dmg` and attach
+it to that release in addition to uploading the artifact.
 
 ## Windows without Visual Studio
 

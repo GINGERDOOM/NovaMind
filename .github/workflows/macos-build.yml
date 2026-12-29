@@ -2,9 +2,14 @@ name: macOS package
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach the .dmg to (optional, e.g. v1.0.0)"
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   macos:
@@ -41,3 +46,9 @@ jobs:
           name: NovaMind-macos-universal
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
+
+      - name: Attach the disk image to the release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ inputs.release_tag }}" src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg --clobber
